@@ -1,0 +1,128 @@
+:root {
+	color-scheme: dark;
+	--terminal-ink: #eae6dd;
+	--terminal-accent: #edba80;
+	--terminal-font: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body {
+	width: 100%;
+	height: 100%;
+	margin: 0;
+	overflow: hidden;
+	background: #050608;
+	color: var(--terminal-ink);
+	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+	-webkit-font-smoothing: antialiased;
+}
+
+#stage {
+	position: absolute;
+	inset: 0;
+	overflow: hidden;
+}
+
+#stage canvas { display: block; }
+
+#terminal {
+	position: fixed;
+	right: max(12px, env(safe-area-inset-right));
+	bottom: max(18px, env(safe-area-inset-bottom));
+	left: max(12px, env(safe-area-inset-left));
+	z-index: 10;
+	pointer-events: none;
+}
+
+.command-shell {
+	width: min(100%, 34rem);
+	margin-inline: auto;
+	overflow: hidden;
+	border: 1px solid #72695d;
+	border-radius: 7px;
+	background: rgb(14 17 23 / 94%);
+	color: var(--terminal-ink);
+	box-shadow: 0 5px 22px rgb(0 0 0 / 35%);
+	font: 13px/1.55 var(--terminal-font);
+	pointer-events: auto;
+}
+
+.command-shell:focus-within { border-color: var(--terminal-accent); }
+
+.command-line {
+	display: flex;
+	align-items: stretch;
+	margin: 0;
+}
+
+.command-prompt, .command-submit {
+	display: grid;
+	place-items: center;
+	flex: 0 0 42px;
+	border: 0;
+	background: transparent;
+	color: var(--terminal-accent);
+	font: inherit;
+	font-weight: 700;
+	cursor: pointer;
+}
+
+.command-prompt:disabled { opacity: 1; cursor: default; }
+.command-prompt:enabled:hover, .command-submit:hover { background: rgb(237 186 128 / 12%); }
+.command-submit { flex-basis: 44px; }
+.command-input:placeholder-shown + .command-submit { display: none; }
+
+.command-input {
+	flex: 1;
+	min-width: 0;
+	height: 44px;
+	border: 0;
+	padding: 0 14px 0 0;
+	outline: none;
+	background: transparent;
+	color: var(--terminal-ink);
+	caret-color: var(--terminal-accent);
+	font: inherit;
+}
+
+.command-input::placeholder { color: #afa99e; opacity: 1; }
+
+.command-output {
+	max-height: min(42dvh, 23rem);
+	overflow: auto;
+	overscroll-behavior: contain;
+	padding: 12px 15px;
+	border-bottom: 1px solid #444342;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	scrollbar-width: thin;
+}
+
+.command-output > div:empty::after { content: "\00a0"; }
+.command-output > div + div { margin-top: 3px; }
+.command-echo { color: var(--terminal-accent); }
+.command-output > .command-echo:not(:first-child) { margin-top: 12px; }
+.command-output a { color: #abd9e6; text-underline-offset: 3px; }
+.command-output a:hover { color: #dbf7ff; }
+
+.command-shell button:focus-visible, .command-output:focus-visible, .command-output a:focus-visible {
+	outline: 2px solid var(--terminal-accent);
+	outline-offset: -2px;
+}
+
+.sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+	#terminal { bottom: max(10px, env(safe-area-inset-bottom)); }
+	.command-input { font-size: 16px; }
+	.command-output { max-height: 36dvh; }
+}
