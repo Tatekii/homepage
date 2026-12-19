@@ -1,4 +1,4 @@
-const firstQuestion = "可以问我「你做过哪些项目？」"
+const firstQuestion = "试试「带我去舰桥」或「推荐一个项目」"
 
 /** A single command line shared by scene controls and the agent. */
 export class CommandTerminal {

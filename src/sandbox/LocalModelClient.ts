@@ -79,6 +79,7 @@ export class LocalModelClient {
 			}
 		}
 		w.onerror = (err) => {
+			this.dispose()
 			this.status = {
 				phase: "error",
 				modelId: MODEL_NAME,
@@ -109,8 +110,9 @@ export class LocalModelClient {
 		return this.status.phase === "ready"
 	}
 
-	public generateNote(systemPrompt: string, userPrompt: string, maxNewTokens = 48): Promise<LocalModelGenResult> {
-		if (!this.isReady()) {
+	public generateNote(systemPrompt: string, userPrompt: string, maxNewTokens = 48, choices?: Record<string, number>, completion = false): Promise<LocalModelGenResult> {
+		if (choices && !this.isReady()) this.load()
+		if (!choices && !this.isReady()) {
 			return Promise.resolve({ ok: false, text: "", ms: 0, backend: "wasm" })
 		}
 		const id = `gen-${this.reqSeq++}`
@@ -121,7 +123,7 @@ export class LocalModelClient {
 				id,
 				systemPrompt,
 				userPrompt,
-				maxNewTokens,
+				maxNewTokens, choices, completion,
 			})
 		})
 	}
@@ -131,6 +133,7 @@ export class LocalModelClient {
 			this.worker.terminate()
 			this.worker = null
 		}
+		for (const resolve of this.pending.values()) resolve({ ok: false, text: "Model worker stopped.", ms: 0, backend: "wasm" })
 		this.pending.clear()
 	}
 }

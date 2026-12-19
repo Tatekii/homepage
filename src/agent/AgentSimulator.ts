@@ -12,7 +12,11 @@ import {
 } from "../sandbox/BrowserSandbox"
 import { LocalModelClient, type LocalModelStatus } from "../sandbox/LocalModelClient"
 import type { LoopEvent, RuntimeGate, StepMode } from "../thread/ThreadGraph"
+import { playgroundChoices, queryWords, toolInstruction } from "./playground"
+import type { CommandStage } from "../engine/CommandStage"
 import { planPortfolioTurn } from "./portfolioConversation"
+
+type VisitResult = PortfolioResult & { request?: PortfolioRequest }
 
 export interface TraceSnapshot {
 	prompt: string
@@ -48,6 +52,7 @@ function isJsExpression(raw: string): string | null {
 }
 
 export class AgentSimulator {
+	private lastSceneAction = ""
 	private portfolio: PortfolioContext = { projects: [], selected: null }
 	private awaitingProject: "open" | "email" | null = null
 	private events: LoopEvent[] = []
@@ -161,15 +166,27 @@ export class AgentSimulator {
 		return this.runGen
 	}
 
-	public planPortfolioMessage(text: string) {
-		const turn = planPortfolioTurn(text, this.portfolio, this.awaitingProject)
-		this.awaitingProject = turn && "reply" in turn ? turn.pending ?? null : null
-		return turn
+	public previewPortfolioMessage(text: string) {
+		return planPortfolioTurn(text, this.portfolio, this.awaitingProject)
 	}
 
 	public async runPortfolioCommand(prompt: string, request: PortfolioRequest): Promise<PortfolioResult> {
 		this.awaitingProject = null
 		const gen = this.beginRun(prompt)
+		const result = await this.portfolioTool(request, gen)
+		if (gen === this.runGen) this.finishTurn(result, "Sandbox")
+		return result
+	}
+
+	private finishTurn(result: PortfolioResult, source: string) {
+		this.appendReply(1, result.text, source, result)
+		this.replaySourceEvents = [...this.events]
+		this.running = false
+		this.completed = true
+		this.dirty = true
+	}
+
+	private async portfolioTool(request: PortfolioRequest, gen: number, remember = true): Promise<PortfolioResult> {
 		const cancelled = { ok: false, ms: 0, text: "Command cancelled." }
 		const ready = await this.initializeSandbox()
 		if (gen !== this.runGen) return cancelled
@@ -215,14 +232,111 @@ export class AgentSimulator {
 		})
 		// Give the returning tool_result one visible transit on the same bus as model runs.
 		if (!(await this.transitWait(180, gen))) return cancelled
-		if (result.ok && result.projects) this.portfolio = { projects: result.projects, selected: null }
+		if (remember && result.ok && result.projects) this.portfolio = { projects: result.projects, selected: null }
 		if (result.ok && result.project) this.portfolio = { ...this.portfolio, selected: result.project }
-		this.appendReply(1, result.text, "Sandbox", result)
-		this.replaySourceEvents = [...this.events]
-		this.running = false
-		this.completed = true
-		this.dirty = true
 		return result
+	}
+
+	public async visit(prompt: string, stage: () => CommandStage, notice: (s: string) => void): Promise<VisitResult> {
+		const gen = this.beginRun(prompt)
+		const parts = prompt.split(/(?:[，,;；。]\s*(?:然后|再(?=帮我|带我|去|看|呼叫|叫|给|写|打开|把)|接着)|\s+(?:and then|then)\s+)/i).map(x => x.trim()).filter(Boolean)
+		if (parts.length > 3) {
+			const result = { ok: false, ms: 0, text: /\p{Script=Han}/u.test(prompt) ? "可以把任务分成每次三个动作吗？" : "Give me up to three actions at a time." }
+			this.finishTurn(result, "Context")
+			return result
+		}
+		let result: VisitResult = { ok: false, ms: 0, text: "Command cancelled." }
+		for (const [index, part] of parts.entries()) {
+			result = await this.visitPart(part, gen, stage, notice)
+			if (gen !== this.runGen) return { ok: false, ms: 0, text: "Command cancelled." }
+			if (!result.ok || result.link || this.awaitingProject || index === parts.length - 1) break
+			notice(result.text)
+			this.contextMessages.push("tool: " + result.text)
+		}
+		this.finishTurn(result, "Playground")
+		return result
+	}
+
+	private async visitPart(prompt: string, gen: number, stage: () => CommandStage, notice: (s: string) => void): Promise<VisitResult> {
+		const language = /\p{Script=Han}/u.test(prompt) ? "zh" : undefined
+		const stopped = { ok: false, ms: 0, text: "Command cancelled." }
+		if (/(?:不要|请勿|不用|不想|别帮|别打开|别叫|别切|先不)|\b(?:do not|don.t|never)\b/i.test(prompt)) {
+			this.awaitingProject = null
+			return { ok: true, ms: 0, text: language ? "好的，这一步跳过。" : "Skipping that action." }
+		}
+		const resolved = this.previewPortfolioMessage(prompt)
+		if (resolved && "reply" in resolved) {
+			this.awaitingProject = resolved.pending ?? null
+			const result = { ok: true, text: resolved.reply, ms: 0 }
+			return result
+		}
+		this.awaitingProject = null
+		const choices = playgroundChoices(prompt, language, resolved?.request)
+
+		const menu = choices.map(c => c.key + " = " + c.description).join("\n")
+		const routingInput = "Available tools:\n" + menu + "\n\nVisitor: " + prompt.slice(0, 1000) + "\nTool:"
+		if (!this.modelClient.isReady()) notice(language ? "正在加载本机 SmolLM2，首次使用会下载模型…" : "Loading SmolLM2 on this device…")
+		const decision = await this.runReasonStep(1, "Choose a tool", toolInstruction, routingInput, 1, gen, Object.fromEntries(choices.map(c => [c.key, c.prior ?? 0])))
+		if (!decision || gen !== this.runGen) return stopped
+		const choice = choices.find(c => c.key === decision.text.trim().toLowerCase())
+		let request: PortfolioRequest | undefined
+		let result: PortfolioResult
+		if (!decision.ok || !choice) {
+			const message = language ? "本机模型未能选择工具。" : "The local model could not select a tool."
+			if (resolved && "request" in resolved) {
+				notice(message + (language ? " 用基础模式执行已识别的请求。" : " Using basic mode for this request."))
+				request = resolved.request
+				result = await this.portfolioTool(request, gen)
+			} else result = { ok: false, ms: decision.ms, text: message + " " + (decision.ok ? "" : decision.text) }
+		} else {
+			const action = choice.action
+			notice(MODEL_NAME + " → " + choice.key + " · " + decision.ms + " ms")
+			if (action.kind === "read") {
+				request = action.request
+				result = await this.portfolioTool(request, gen)
+			} else if (action.kind === "brief") {
+				const facts = await this.portfolioTool({ command: "projects", language }, gen, false)
+				if (gen !== this.runGen) return stopped
+				const projects = facts.projects ?? []
+				if (!facts.ok || !projects.length) result = facts
+				else {
+					const descriptions = facts.text.toLowerCase().split(/\n\s*\n/)
+					const words = queryWords(prompt, language).filter(w => !/^(project|projects|兴趣|感兴趣|作品|项目|推荐|开发|interested|developer)$/.test(w))
+					const options = Object.fromEntries(projects.map((_, i) => {
+						const matches = words.filter(w => descriptions[i]?.includes(w) && !descriptions.every(d => d.includes(w)))
+						return [String(i + 1), Math.min(25, matches.reduce((sum, w) => sum + 7 + w.length * 3, 0))]
+					}))
+					const selection = await this.runReasonStep(2, "Match a project", "Choose the numbered project most relevant to the visitor. Return its number.",
+						facts.text + "\nVisitor: " + prompt.slice(0, 1000) + "\nBest project number:", 1, gen, options)
+					if (!selection || gen !== this.runGen) return stopped
+					const project = projects[Number(selection.text) - 1]
+					if (selection.ok && project) {
+						request = { command: "project", target: project.id, language }
+						result = await this.portfolioTool(request, gen)
+					} else result = { ok: false, ms: selection.ms, text: language ? "这次没选出项目，可以换一种描述。" : "Could you describe your interests another way?" }
+				}
+			} else if (action.kind === "radio") {
+				const reply = await this.runReasonStep(2, "Bridge radio", "",
+					"Starship bridge radio transcript. Write one line of crew dialogue.\nStation status: " + (this.lastSceneAction || "on watch") +
+					"\nVisitor's topic: " + prompt.slice(0, 300) + "\nDuty officer: All stations,", 40, gen, undefined, true)
+				if (!reply || gen !== this.runGen) return stopped
+				const line = reply.text.split(/\n/)[0].trim()
+				result = { ok: reply.ok, text: reply.ok ? (language ? "舰桥英语广播 · " : "Bridge radio · ") + "All stations, " + line : reply.text, ms: reply.ms }
+			} else if (action.kind === "help") {
+				result = { ok: true, ms: 0, text: language ? "想去舰桥看值班员、挑一个项目，还是让我写一段值班广播？" : "Visit the bridge, explore a project, or ask for a radio announcement?" }
+			} else {
+				const ok = action.kind === "view" ? stage().showView(action.id) : stage().callLift()
+				const text = !ok ? (language ? "当前视图不支持这个动作。" : "This view is unavailable.")
+					: action.kind === "view" ? (language ? "镜头已切换 · " : "Camera · ") + action.id : (language ? "已呼叫舰桥电梯。" : "Bridge lift called.")
+				if (ok) this.lastSceneAction = action.kind === "view" ? "Camera on " + action.id : "Bridge elevator called"
+				result = { ok, ms: 0, text }
+				this.pushEvent({ id: this.nextId("scene"), iteration: 1, phase: "observe", messageRole: "tool_result", stopReason: null,
+					moduleId: "context", fromModule: "soc-core", toModule: "context", direction: "in", badge: "SCENE",
+					title: "scene." + choice.key, subtitle: "Control room", detail: text, status: ok ? "done" : "error", accentRole: "local" })
+			}
+		}
+		if (gen !== this.runGen) return stopped
+		return { ...result, request }
 	}
 
 	public replay(): void {
@@ -308,6 +422,8 @@ export class AgentSimulator {
 		userPrompt: string,
 		maxTokens: number,
 		gen: number,
+		choices?: Record<string, number>,
+		completion = false,
 	): Promise<{ ok: boolean; text: string; ms: number; backend: "webgpu" | "wasm" } | null> {
 		const id = this.nextId("reason")
 		this.pushEvent({
@@ -323,12 +439,12 @@ export class AgentSimulator {
 			badge: "REASON",
 			title: label,
 			subtitle: "Reading Context…",
-			detail: `Feeding full Thread Context into stateless ${MODEL_NAME} (Web Worker)…`,
+			detail: `Running ${label} with ${MODEL_NAME} in the local worker…`,
 			status: "running",
 			accentRole: "core",
 		})
 
-		const res = await this.modelClient.generateNote(sysPrompt, userPrompt, maxTokens)
+		const res = await this.modelClient.generateNote(sysPrompt, userPrompt, maxTokens, choices, completion)
 		if (gen !== this.runGen) return null
 
 		this.patchEvent(id, {
@@ -1010,6 +1126,7 @@ export class AgentSimulator {
 
 	public resetThread(): void {
 		this.portfolio = { projects: [], selected: null }
+		this.lastSceneAction = ""
 		this.awaitingProject = null
 		this.cancelWaiters()
 		this.runGen++

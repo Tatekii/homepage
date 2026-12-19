@@ -3,7 +3,6 @@ import { CommandCrew } from "./commandCrew"
 import { CommandDisplays } from "./commandDisplays"
 import { CommandLighting } from "./commandLighting"
 import { buildGalleryWalls, GLAZING_REFLECTION_LAYER, upperWallReturn } from "./commandGalleryWalls"
-import { CommandTour } from "./commandTour"
 import { BridgeLift } from "./bridgeLift"
 import { createMagiIndicator, getMagiStates, MAGI_ROLES, type MagiRole, type MagiIndicator } from "./magiIndicators"
 import { getCommandView, type CommandView } from "./commandViews"
@@ -168,7 +167,6 @@ export class Magi3DScene implements CommandStage {
 	private readonly scene: THREE.Scene
 	private readonly camera: THREE.PerspectiveCamera
 	private readonly controls: OrbitControls
-	private readonly tour: CommandTour
 	private readonly resizeObserver: ResizeObserver | null = null
 	private readonly toonMap: THREE.DataTexture
 
@@ -233,7 +231,6 @@ export class Magi3DScene implements CommandStage {
 		this.controls.minDistance = Math.min(6, this.camera.position.distanceTo(this.controls.target))
 		this.controls.maxDistance = Math.max(30, this.camera.position.distanceTo(this.controls.target))
 		this.controls.maxPolarAngle = Math.PI * 0.55
-		this.tour = new CommandTour(this.scene, this.camera, this.controls, this.reducedMotion)
 		this.controls.addEventListener("start", () => {
 			this.renderer.domElement.style.cursor = "grabbing"
 		})
@@ -448,7 +445,6 @@ export class Magi3DScene implements CommandStage {
 		})
 		const nearest = this.picker.intersectObjects(solids, false)[0]
 		if (!nearest || call.distance <= nearest.distance + 0.025) {
-			this.tour.interrupt()
 			this.lift.activate()
 		}
 	}
@@ -467,7 +463,6 @@ export class Magi3DScene implements CommandStage {
 	public start(): void {
 		if (this.running) return
 		this.running = true
-		this.tour.interrupt()
 		this.lastTick = performance.now()
 		this.tick(this.lastTick)
 	}
@@ -485,7 +480,6 @@ export class Magi3DScene implements CommandStage {
 		}
 		const snap = this.lastSnap
 
-		this.tour.update(now, elapsed)
 		this.controls.update()
 		this.lift.update(elapsed, this.reducedMotion.matches)
 		const moving = (snap.running || snap.replaying) && !snap.pausedNextLabel
@@ -499,7 +493,6 @@ export class Magi3DScene implements CommandStage {
 		const view = getCommandView(id)
 		if (view.id !== id) return false
 		this.view = view
-		this.tour.interrupt()
 		// Clear residual orbit damping before applying the calibrated camera.
 		this.controls.enableDamping = false
 		this.controls.update()
@@ -527,7 +520,6 @@ export class Magi3DScene implements CommandStage {
 
 	public dispose(): void {
 		this.running = false
-		this.tour.dispose()
 		if (this.rafId !== null) cancelAnimationFrame(this.rafId)
 		this.resizeObserver?.disconnect()
 		window.removeEventListener("resize", this.handleResize)

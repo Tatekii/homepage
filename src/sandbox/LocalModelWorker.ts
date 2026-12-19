@@ -1,4 +1,4 @@
-import type { TextGenerationPipeline } from "@huggingface/transformers"
+import type { TextGenerationPipeline, Tensor } from "@huggingface/transformers"
 import { MODEL_ID, MODEL_DTYPE } from "../config/localModel"
 
 let generator: TextGenerationPipeline | null = null
@@ -24,6 +24,8 @@ interface WorkerRequest {
 	systemPrompt?: string
 	userPrompt?: string
 	maxNewTokens?: number
+	completion?: boolean
+	choices?: Record<string, number>
 }
 
 async function ensureLoaded(): Promise<void> {
@@ -103,6 +105,34 @@ async function ensureLoaded(): Promise<void> {
 	return loadingPromise
 }
 
+// Compare the model's next-token scores only among the tools offered for this turn.
+async function choiceProcessor(words: Record<string, number>, pipe: TextGenerationPipeline) {
+	const { LogitsProcessorList, LogitsProcessor } = await import("@huggingface/transformers")
+	const ids = new Map<number, number>()
+	for (const [word, prior] of Object.entries(words)) {
+		const before = ids.size
+		for (const prefix of ["", " "]) {
+			for (const spelling of [word, word[0].toUpperCase() + word.slice(1)]) {
+				const tokens = pipe.tokenizer.encode(prefix + spelling, { add_special_tokens: false })
+				if (tokens.length === 1) ids.set(tokens[0], prior)
+			}
+		}
+		if (ids.size === before) throw new Error("Invalid tool token: " + word)
+	}
+	const processors = new LogitsProcessorList()
+	processors.push(new class extends LogitsProcessor {
+		_call(_input: bigint[][], logits: Tensor) {
+			const data = logits.data as Float32Array
+			const keep = Array.from(ids, ([id, prior]) => [id, data[id] + prior])
+			data.fill(-Infinity)
+			for (const [id, score] of keep) data[id] = score
+			return logits
+		}
+	}())
+	return processors
+}
+
+let inference: Promise<void> = Promise.resolve()
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 	const msg = event.data
 	if (msg.type === "load") {
@@ -115,44 +145,49 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 	}
 
 	if (msg.type === "generate" && msg.id) {
-		const t0 = performance.now()
-		try {
-			await ensureLoaded()
-			if (!generator) throw new Error("Model failed to initialize")
-			const messages = [
-				{ role: "system", content: msg.systemPrompt ?? "You are a concise systems runtime note writer. Reply in 1 short sentence." },
-				{ role: "user", content: msg.userPrompt ?? "" },
-			]
-			const output = (await generator(messages, {
-				max_new_tokens: msg.maxNewTokens ?? 48,
-				do_sample: false,
-			})) as Array<{ generated_text: Array<{ role: string; content: string }> | string }>
+		inference = inference.then(async () => {
+			const t0 = performance.now()
+			try {
+				await ensureLoaded()
+				if (!generator) throw new Error("Model failed to initialize")
+				const messages = [
+					{ role: "system", content: msg.systemPrompt ?? "You are a concise systems runtime note writer. Reply in 1 short sentence." },
+					{ role: "user", content: msg.userPrompt ?? "" },
+				]
+				const output = (await generator(msg.completion ? msg.userPrompt ?? "" : messages, {
+					max_new_tokens: msg.maxNewTokens ?? 48,
+					do_sample: !!msg.completion,
+					return_full_text: false,
+					...(msg.completion && { temperature: 0.7, repetition_penalty: 1.15 }),
+					...(msg.choices && { logits_processor: await choiceProcessor(msg.choices, generator) }),
+				})) as Array<{ generated_text: Array<{ role: string; content: string }> | string }>
 
-			const first = output[0]?.generated_text
-			let text = ""
-			if (Array.isArray(first)) {
-				text = first[first.length - 1]?.content ?? ""
-			} else if (typeof first === "string") {
-				text = first
+				const first = output[0]?.generated_text
+				let text = ""
+				if (Array.isArray(first)) {
+					text = first[first.length - 1]?.content ?? ""
+				} else if (typeof first === "string") {
+					text = first
+				}
+				const ms = Math.round(performance.now() - t0)
+				self.postMessage({
+					type: "generated",
+					id: msg.id,
+					ok: true,
+					text: text.trim(),
+					ms,
+					backend: activeBackend,
+				})
+			} catch (err) {
+				self.postMessage({
+					type: "generated",
+					id: msg.id,
+					ok: false,
+					text: err instanceof Error ? err.message : String(err),
+					ms: Math.round(performance.now() - t0),
+					backend: activeBackend,
+				})
 			}
-			const ms = Math.round(performance.now() - t0)
-			self.postMessage({
-				type: "generated",
-				id: msg.id,
-				ok: true,
-				text: text.trim(),
-				ms,
-				backend: activeBackend,
-			})
-		} catch (err) {
-			self.postMessage({
-				type: "generated",
-				id: msg.id,
-				ok: false,
-				text: err instanceof Error ? err.message : String(err),
-				ms: Math.round(performance.now() - t0),
-				backend: activeBackend,
-			})
-		}
+		})
 	}
 }

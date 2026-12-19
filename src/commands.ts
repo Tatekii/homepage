@@ -2,7 +2,7 @@ import type { AgentSimulator, TraceSnapshot } from "./agent/AgentSimulator"
 import { PORTFOLIO_TARGETS } from "./config/identity"
 import { MODEL_NAME } from "./config/localModel"
 import type { CommandStage } from "./engine/CommandStage"
-import { isPortfolioActionAllowed, type PortfolioRequest } from "./sandbox/BrowserSandbox"
+import { isPortfolioActionAllowed, type PortfolioResult, type PortfolioRequest } from "./sandbox/BrowserSandbox"
 import type { CommandTerminal } from "./ui/terminal"
 
 const help = [
@@ -68,7 +68,7 @@ export class Commands {
 				return
 			case "mail": case "email": case "邮件": {
 				// Keep the explicit subject | body form literal. Spoken references use the same planner as Chinese.
-				if (word === "email" && args && !args.includes("|") && this.converse(raw)) return
+				if (word === "email" && args && !args.includes("|") && this.agent.previewPortfolioMessage(raw)) break
 				const split = args.indexOf("|")
 				const subject = (split < 0 ? args : args.slice(0, split)).trim()
 				const body = split < 0 ? "" : args.slice(split + 1).trim()
@@ -121,41 +121,32 @@ export class Commands {
 				return
 			}
 		}
-		if (!this.converse(raw)) this.terminal.write(language
-			? "你想了解我的项目、工作经历，还是联系方式？"
-			: "What would you like to know about my projects, experience or contact details?")
+		void this.tool(raw)
 	}
 
-	private converse(raw: string): boolean {
-		const turn = this.agent.planPortfolioMessage(raw)
-		if (!turn) return false
-		if ("request" in turn) {
-			void this.tool(raw, turn.request)
-		} else {
-			this.terminal.write(turn.reply)
-		}
-		return true
-	}
-
-	private async tool(raw: string, request: PortfolioRequest) {
+	private async tool(raw: string, request?: PortfolioRequest) {
 		if (this.activeTool || this.modelRun) {
-			this.terminal.write(request.language === "zh" ? "上一句还在处理，请等回复后再说一次。" : "A command is in progress. Please try again after the reply.")
+			this.terminal.write(/\p{Script=Han}/u.test(raw) ? "上一句还在处理，请等回复后再说一次。" : "A command is in progress. Please try again after the reply.")
 			return
 		}
 		const run: { tab: Window | null } = { tab: null }
 		this.activeTool = run
 		try {
 			// Reserve the user's tab synchronously. Only a matching sandbox reply can navigate it.
-			if (request.command === "open") {
+			const hint = request ? { request } : this.agent.previewPortfolioMessage(raw)
+			if (hint && "request" in hint && hint.request.command === "open") {
 				try {
 					run.tab = window.open("about:blank", "_blank")
 					if (run.tab) run.tab.opener = null
 				} catch { /* The terminal will offer the verified link. */ }
 			}
-			const result = await this.agent.runPortfolioCommand(raw, request)
+			const result: PortfolioResult & { request?: PortfolioRequest } = request ? await this.agent.runPortfolioCommand(raw, request) : await this.agent.visit(raw, this.stage, message => {
+				if (this.activeTool === run) this.terminal.write(message)
+			})
+			request ??= result.request
 			if (this.activeTool !== run) return
 			this.terminal.write(result.text)
-			if (result.ok) {
+			if (request && result.ok) {
 				const zh = request.language === "zh"
 				if (result.projects && result.projects.length >= 2) {
 					this.terminal.suggest(zh ? "可以接着说「打开第二个」" : "Try “open the second one”")
@@ -165,7 +156,7 @@ export class Commands {
 					this.terminal.suggest(zh ? "还有什么想了解的？" : "What else would you like to know?")
 				}
 			}
-			if (!result.ok || !result.link || !isPortfolioActionAllowed(request, result.link.href)) return
+			if (!request || !result.ok || !result.link || !isPortfolioActionAllowed(request, result.link.href)) return
 
 			const { href, label } = result.link
 			if (request.command === "open" && run.tab && !run.tab.closed) {

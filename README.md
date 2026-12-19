@@ -30,7 +30,7 @@ A conversation can start like this:
 
 The sandbox returns a numbered list from the portfolio. The second turn opens the corresponding repository in a new tab. Back in the terminal, the third turn prepares an editable draft with that project's name and URL and hands it to the visitor’s mail handler. The terminal keeps a draft link if the browser needs another click. Project references belong to the current tab. Reloading the page or entering `重新开始` starts a fresh conversation.
 
-Local intent matching handles these conversations without downloading a model. The following commands are also available.
+Free-form turns load SmolLM2 in a browser worker. Tool vocabulary narrows the menu and supplies a score prior for constrained decoding. Try “先去舰桥，再呼叫电梯”, “我对视频开发感兴趣，帮我推荐一个项目”, or “写一句出发前的舰桥广播”. Recommendations read the sandbox catalog, rank its entries with the model and retrieve the selected record. The bridge radio generates short English transmissions. The terminal shows the selected tool and elapsed time. Explicit commands also work offline after the page loads.
 
 | Command | Action |
 | --- | --- |
@@ -49,10 +49,10 @@ Local intent matching handles these conversations without downloading a model. T
 
 Short aliases include `关于` for `whoami`, `项目` for `projects` and `叫电梯` for `lift`. Press `/` to focus the terminal.
 
-The model loads on demand for `init` or `run`. Its first use downloads quantized SmolLM2-135M-Instruct. Portfolio commands and sandbox checks work independently of the model.
+The model loads on demand for conversation, `init` or `run`. Its first use downloads quantized SmolLM2-135M-Instruct. Portfolio commands and sandbox checks work independently of the model.
 
 ## Scene controls
 
 Drag to orbit and scroll or pinch to zoom. Click the physical bridge lift panel to call the car. Open a camera directly with a URL such as `/?view=vice-bay` or `/?view=bridge-deck`.
 
-The camera starts touring after 18 seconds of inactivity. Typing in the terminal pauses touring. The scene respects reduced-motion preferences. When WebGL2 is unavailable, the instruments use Canvas2D and keep the same agent session.
+The camera holds its position while idle. Ask the terminal to change viewpoints or move the camera manually. The scene respects reduced-motion preferences. When WebGL2 is unavailable, the instruments use Canvas2D and keep the same agent session.
