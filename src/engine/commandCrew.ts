@@ -1,8 +1,9 @@
 import * as THREE from "three"
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js"
 import type { LoopPhase } from "../thread/ThreadGraph"
+import { CREW_GROUPS, type CrewGroup, type CrewReading, type CrewTask } from "./CommandStage"
 
-type Duty = "watch" | "chart" | "service" | "console"
+type Duty = CrewGroup
 type Part = [THREE.BufferGeometry, number, x: number, y: number, z: number, pitch?: number]
 
 /** Bake the rigid pieces of each joint into one draw, including its uniform colors. */
@@ -200,6 +201,7 @@ interface Figure {
 	stop: number
 	direction: -1 | 0 | 1
 	activity: Activity
+	pose: Activity | "walking"
 	partner?: Figure
 	remaining: number
 	clock: number
@@ -215,6 +217,7 @@ const onDuty = (f: Figure, phase: LoopPhase) => f.task === phase || (phase === "
 const seatedArmPitch = 0.47
 
 export class CommandCrew {
+	private readonly orders: Record<CrewGroup, CrewTask> = { watch: "auto", chart: "auto", service: "auto", console: "auto" }
 	private readonly figures: Figure[] = []
 	private readonly material: THREE.MeshToonMaterial
 	private readonly watchUniform: THREE.MeshToonMaterial
@@ -296,7 +299,7 @@ export class CommandCrew {
 		parent.add(person)
 		this.figures.push({
 			duty, task, person, torso, head, left, right, legs, yaw, route: [[x, z], ...patrol], stop: 0, direction: 0,
-			activity: duty === "watch" ? "observe" : "operate", remaining: between(0.6, 3.7),
+			activity: duty === "watch" ? "observe" : "operate", pose: duty === "watch" ? "observe" : "operate", remaining: between(0.6, 3.7),
 			clock: between(0, 20), tempo: between(0.85, 1.2), stride: 0, pace: 0,
 		})
 	}
@@ -316,7 +319,7 @@ export class CommandCrew {
 			let nearest: Figure | undefined
 			let distance = 2.1
 			for (const peer of this.figures) {
-				if (peer === f || peer.person.parent !== f.person.parent || peer.direction || peer.stop !== 0 || onDuty(peer, phase) || peer.partner) continue
+				if (peer === f || peer.person.parent !== f.person.parent || peer.direction || peer.stop !== 0 || onDuty(peer, phase) || peer.partner || this.orders[peer.duty] !== "auto") continue
 				const d = peer.person.position.distanceTo(f.person.position)
 				if (d < distance) { nearest = peer; distance = d }
 			}
@@ -357,24 +360,53 @@ export class CommandCrew {
 		return travel / dt
 	}
 
-	update(dt: number, phase: LoopPhase, alert: boolean): void {
-		if (dt <= 0) return // reduced motion also freezes decisions and patrol progress
-		const blend = 1 - Math.exp(-dt * 5)
+	assign(group: CrewGroup | "all", task: CrewTask, phase: LoopPhase, alert: boolean, reducedMotion: boolean): void {
+		for (const duty of CREW_GROUPS) if (group === "all" || group === duty) this.orders[duty] = task
 		for (const f of this.figures) {
-			const called = alert || onDuty(f, phase)
+			if (group !== "all" && group !== f.duty) continue
+			f.partner = undefined
+			// A recalled operator still has to reach their worktop. Reduced motion shows the
+			// same arrival as one static pose, using the original seat/standing attachment.
+			if (reducedMotion && task !== "auto") {
+				const [x, z] = f.route[0]
+				f.person.position.x = x; f.person.position.z = z
+				f.person.rotation.y = f.yaw
+				f.stop = f.direction = f.pace = 0
+			}
+		}
+		this.update(0, phase, alert, group)
+	}
+
+	read(): CrewReading[] {
+		return CREW_GROUPS.map(group => {
+			const people = this.figures.filter(f => f.duty === group)
+			const count = (pose: Figure["pose"]) => people.filter(f => f.pose === pose).length
+			return { group, task: this.orders[group], count: people.length, working: count("operate"),
+				reporting: count("report"), observing: count("observe") + count("listen"), walking: count("walking") }
+		})
+	}
+
+	update(dt: number, phase: LoopPhase, alert: boolean, applyGroup?: CrewGroup | "all"): void {
+		if (dt <= 0 && !applyGroup) return
+		const blend = applyGroup ? 1 : 1 - Math.exp(-dt * 5)
+		for (const f of this.figures) {
+			if (applyGroup && applyGroup !== "all" && f.duty !== applyGroup) continue
+			const order = this.orders[f.duty]
+			const called = alert || order !== "auto" || onDuty(f, phase)
 			if (called) {
 				f.partner = undefined
 				// Retrace the same aisle from the current point, including any corners.
 				if (f.direction >= 0 && f.stop > 0) { f.direction = -1; f.stop-- }
 			} else if (!f.direction && (f.remaining -= dt) <= 0) this.chooseActivity(f, phase)
 
-			const speed = f.direction ? this.walk(f, dt) : 0
+			const speed = f.direction ? (dt > 0 ? this.walk(f, dt) : f.pace * 0.6) : 0
 			f.pace += (speed / 0.6 - f.pace) * blend
 			f.clock += dt * f.tempo
 			const t = f.clock, seated = f.duty === "console"
 			const atControls = !f.direction && f.stop === 0 && Math.abs(angleDifference(f.yaw, f.person.rotation.y)) < 0.45
-			const duty = alert || (called && f.duty === "watch") ? "report" : called ? "operate" : f.activity
+			const duty = alert ? "report" : order !== "auto" ? order : called && f.duty === "watch" ? "report" : called ? "operate" : f.activity
 			const activity = !atControls && (called || duty === "operate") ? "observe" : duty
+			f.pose = f.direction ? "walking" : activity
 			const peer = f.partner?.partner === f ? f.partner : undefined
 			let look = Math.sin(t * 0.72) * (activity === "observe" ? 0.60 : 0.12)
 			let facing = f.yaw

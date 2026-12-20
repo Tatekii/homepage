@@ -1,7 +1,7 @@
 import * as THREE from "three"
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js"
 import type { CommandCrew } from "./commandCrew"
-import { BridgeLift } from "./bridgeLift"
+import type { BridgeLift } from "./bridgeLift"
 import { MAGI_UNITS, type MagiRole, type MagiIndicator } from "./magiIndicators"
 
 export const COL_BG = 0x040710
@@ -108,46 +108,6 @@ export function makeCommandFloorTexture(): THREE.CanvasTexture {
 	return tex
 }
 
-/** Crisp EVA left-wall diagonal amber diamond lattice inside a chamfered octagon aperture (Ref #1). */
-export function makeDiamondWallTexture(): THREE.CanvasTexture {
-	const c = document.createElement("canvas")
-	c.width = 768
-	c.height = 384
-	const ctx = c.getContext("2d")!
-	ctx.clearRect(0, 0, 768, 384)
-
-	ctx.save()
-	ctx.beginPath()
-	ctx.moveTo(76, 16)
-	ctx.lineTo(692, 16)
-	ctx.lineTo(752, 128)
-	ctx.lineTo(752, 256)
-	ctx.lineTo(692, 368)
-	ctx.lineTo(76, 368)
-	ctx.lineTo(16, 256)
-	ctx.lineTo(16, 128)
-	ctx.closePath()
-	ctx.clip()
-
-	ctx.fillStyle = "rgba(5, 8, 16, 0.86)"
-	ctx.fillRect(0, 0, 768, 384)
-
-	ctx.strokeStyle = "#ffb04d"
-	ctx.lineWidth = 2.4
-	ctx.globalAlpha = 0.82
-	const spacing = 42
-	for (let k = -420; k < 1200; k += spacing) {
-		ctx.beginPath(); ctx.moveTo(k, 0); ctx.lineTo(k + 384, 384); ctx.stroke()
-		ctx.beginPath(); ctx.moveTo(k + 384, 0); ctx.lineTo(k, 384); ctx.stroke()
-	}
-	ctx.restore()
-
-	const tex = new THREE.CanvasTexture(c)
-	tex.colorSpace = THREE.SRGBColorSpace
-	return tex
-}
-
-/** Paint on the long service doors and the narrower lid, readable from the front of the gallery. */
 function makeMagiStencil(number: string, name: string, lid = false): THREE.CanvasTexture {
 	const canvas = document.createElement("canvas")
 	canvas.width = lid ? 328 : 640
@@ -166,89 +126,34 @@ function makeMagiStencil(number: string, name: string, lid = false): THREE.Canva
 	return map
 }
 
-export function makeHoloGridTexture(cols = 8, rows = 10): THREE.CanvasTexture {
-	const c = document.createElement("canvas")
-	c.width = 512
-	c.height = 512
-	const ctx = c.getContext("2d")!
-	ctx.clearRect(0, 0, 512, 512)
-	// The scene tints this neutral projection to match the live operation.
-	ctx.fillStyle = "rgba(255, 255, 255, 0.035)"
-	ctx.fillRect(0, 0, 512, 512)
-	ctx.strokeStyle = "rgba(255, 255, 255, 0.92)"
-	ctx.lineWidth = 2.6
-	for (let i = 0; i <= cols; i++) {
-		const x = (i / cols) * 512
-		ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 512); ctx.stroke()
-	}
-	for (let j = 0; j <= rows; j++) {
-		const y = (j / rows) * 512
-		ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(512, y); ctx.stroke()
-	}
-	ctx.fillStyle = "#fff"
-	for (let i = 1; i < cols; i += 2) {
-		for (let j = 1; j < rows; j += 2) {
-			const x = (i / cols) * 512
-			const y = (j / rows) * 512
-			ctx.fillRect(x - 5, y - 1.5, 10, 3)
-			ctx.fillRect(x - 1.5, y - 5, 3, 10)
-		}
-	}
-	const tex = new THREE.CanvasTexture(c)
-	tex.colorSpace = THREE.SRGBColorSpace
-	return tex
-}
-
-export function makeEmergencyHexTexture(): THREE.CanvasTexture {
-	const c = document.createElement("canvas")
-	c.width = 256
-	c.height = 256
-	const ctx = c.getContext("2d")!
-	ctx.clearRect(0, 0, 256, 256)
-	ctx.fillStyle = "#dc2a22"
-	ctx.beginPath()
-	for (let k = 0; k < 6; k++) {
-		const a = (k / 6) * Math.PI * 2 + Math.PI / 6
-		const px = 128 + Math.cos(a) * 112
-		const py = 128 + Math.sin(a) * 112
-		if (k === 0) ctx.moveTo(px, py)
-		else ctx.lineTo(px, py)
-	}
-	ctx.closePath()
-	ctx.fill()
-	ctx.fillStyle = "#160708"
-	ctx.fillRect(16, 108, 224, 40)
-	ctx.fillStyle = "#ff453a"
-	ctx.font = "bold 24px ui-monospace, monospace"
-	ctx.textAlign = "center"
-	ctx.fillText("EMERGENCY", 128, 136)
-	const tex = new THREE.CanvasTexture(c)
-	tex.colorSpace = THREE.SRGBColorSpace
-	return tex
-}
-
-export function makeHeatTerrainMaterial(): THREE.ShaderMaterial {
+export function makeHeatTerrainMaterial(trace: THREE.Texture): THREE.ShaderMaterial {
 	return new THREE.ShaderMaterial({
+		uniforms: { trace: { value: trace } },
 		transparent: true,
 		depthWrite: false,
 		side: THREE.DoubleSide,
 		vertexShader: `
+			uniform sampler2D trace;
 			varying float vElev;
 			varying vec2 vUv;
+			varying vec3 signal;
 			void main() {
 				vUv = uv;
-				vElev = position.z;
-				gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+				signal = texture2D(trace, uv).rgb;
+				vElev = position.z + 0.24 * signal.r + 0.69 * signal.g + 0.32 * signal.b;
+				gl_Position = projectionMatrix * modelViewMatrix * vec4(position.xy, vElev, 1.0);
 			}
 		`,
 		fragmentShader: `
 			varying float vElev;
 			varying vec2 vUv;
+			varying vec3 signal;
 			void main() {
 				float cLine = 1.0 - smoothstep(0.0, 0.14, abs(fract(vElev * 16.0) - 0.5));
 				float edge = smoothstep(0.0, 0.06, vUv.x) * (1.0 - smoothstep(0.94, 1.0, vUv.x))
 					* smoothstep(0.0, 0.06, vUv.y) * (1.0 - smoothstep(0.94, 1.0, vUv.y));
 				vec3 baseCol = mix(vec3(0.45, 0.08, 0.02), vec3(1.0, 0.48, 0.06), clamp(vElev * 2.4 + 0.45, 0.0, 1.0));
+				baseCol = mix(baseCol, vec3(0.97, 0.12, 0.055), signal.b);
 				vec3 col = mix(baseCol, vec3(1.0, 0.82, 0.40), cLine * 0.85);
 				float alpha = edge * (0.28 + cLine * 0.60);
 				gl_FragColor = vec4(col, alpha);
@@ -535,47 +440,6 @@ function makeBridgeDeckSkin(outline: [number, number][]): THREE.CanvasTexture {
 	return map
 }
 
-function makeChartGlass(): THREE.CanvasTexture {
-	const canvas = document.createElement("canvas")
-	canvas.width = 384
-	canvas.height = 224
-	const ctx = canvas.getContext("2d")!
-	const light = ctx.createLinearGradient(0, 0, 384, 224)
-	light.addColorStop(0, "#428ca5")
-	light.addColorStop(0.55, "#88dce2")
-	light.addColorStop(1, "#54acbd")
-	ctx.fillStyle = light
-	ctx.fillRect(0, 0, 384, 224)
-	ctx.strokeStyle = "#79bdcc"
-	ctx.lineWidth = 1
-	for (let x = 0; x <= 384; x += 24) {
-		ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 224); ctx.stroke()
-	}
-	for (let y = 0; y <= 224; y += 24) {
-		ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(384, y); ctx.stroke()
-	}
-	ctx.lineWidth = 2
-	for (let ring = 1; ring <= 11; ring++) {
-		ctx.beginPath()
-		for (let i = 0; i <= 96; i++) {
-			const a = i * Math.PI / 48
-			const r = ring * (7.4 + 1.45 * Math.sin(3 * a + ring * 0.08) + 0.96 * Math.cos(5 * a))
-			const x = 207 + Math.cos(a) * r * 1.65
-			const y = 105 + Math.sin(a) * r + 0.20 * (x - 207)
-			if (i === 0) ctx.moveTo(x, y)
-			else ctx.lineTo(x, y)
-		}
-		ctx.closePath()
-		ctx.strokeStyle = ring % 3 ? "#b5eef1" : "#e7fcff"
-		ctx.stroke()
-	}
-	ctx.fillStyle = "#f2bb78"
-	ctx.fillRect(169, 101, 10, 3)
-	ctx.fillRect(172, 98, 3, 10)
-	const map = new THREE.CanvasTexture(canvas)
-	map.colorSpace = THREE.SRGBColorSpace
-	return map
-}
 
 function fitBlocks(geometry: THREE.BoxGeometry) {
 	return (parent: THREE.Object3D, material: THREE.Material, at: [number, number, number], size: [number, number, number]) => {
@@ -588,7 +452,7 @@ function fitBlocks(geometry: THREE.BoxGeometry) {
 }
 
 /** Open bridge above three independently supported analysis balconies. */
-export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Record<MagiRole, MagiIndicator>, crew: CommandCrew, lift = new BridgeLift(toonMap)): THREE.Group {
+export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Record<MagiRole, MagiIndicator>, crew: CommandCrew, lift: BridgeLift, chart: THREE.Texture): THREE.Group {
 	const tower = new THREE.Group()
 	const keys = makeControlKeys(toonMap)
 	const armour = makeArmourTexture()
@@ -829,8 +693,9 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 	table.add(frameTop)
 	block(table, dark, [0, 0.333, 0], [1.64, 0.013, 0.89])
 	const glass = new THREE.Mesh(new THREE.PlaneGeometry(1.59, 0.84),
-		new THREE.MeshBasicMaterial({ map: makeChartGlass() }))
-	glass.rotation.x = -Math.PI / 2
+		new THREE.MeshBasicMaterial({ map: chart }))
+	// The aft command position reads the shared diagram looking forward along +Z.
+	glass.rotation.set(-Math.PI / 2, 0, Math.PI)
 	glass.position.y = 0.343
 	table.add(glass)
 	const slip = new THREE.MeshToonMaterial({ color: 0xf2e9cd, gradientMap: toonMap })
@@ -942,9 +807,9 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 	return tower
 }
 
-/**
- * Foreground Corner Vice Command Center (Gainax Blueprint pink bays at Bottom-Left / Bottom-Right).
- */
+export type DeskMeters = Record<MagiRole, { level: THREE.Object3D; latency: THREE.Object3D }[]>
+
+/** Foreground vice command balcony at either end of the gallery. */
 export function buildViceConsoleBay(
 	bx: number,
 	bz: number,
@@ -952,6 +817,7 @@ export function buildViceConsoleBay(
 	toonMap: THREE.DataTexture,
 	crew: CommandCrew,
 	bridgeTarget: THREE.Vector3,
+	meters: DeskMeters,
 ): THREE.Group {
 	const bay = new THREE.Group()
 	bay.position.set(bx, 0.02, bz)
@@ -1066,13 +932,17 @@ export function buildViceConsoleBay(
 		scale.scale.x = 0.77
 		scale.position.set(0.504, 0, 0.024)
 		dash.add(scale)
-		for (const y of [0.046, -0.036]) {
+		const needles = [0.046, -0.036].map(y => {
 			const wheel = new THREE.Mesh(grip, metal)
 			wheel.position.set(0.495, y, 0.037)
 			dash.add(wheel)
-			const pointer = block(dash, graphite, [0.495, y + 0.005, 0.049], [0.0045, 0.019, 0.003])
-			pointer.rotation.z = y > 0 ? 0.44 : -0.24
-		}
+			const hub = new THREE.Group()
+			hub.position.set(0.495, y, 0.052)
+			block(hub, graphite, [0, 0.0125, 0], [0.005, 0.028, 0.003])
+			dash.add(hub)
+			return hub
+		})
+		meters[role].push({level: needles[0], latency: needles[1]})
 		const board = keys.clone()
 		board.position.set(0, 0.837, -0.185)
 		board.rotation.x = 0.045

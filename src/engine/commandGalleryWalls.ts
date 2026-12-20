@@ -126,7 +126,7 @@ function windowSpill(): THREE.MeshBasicMaterial {
 	return new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })
 }
 
-export function buildGalleryWalls(probe: THREE.CubeCamera): [THREE.Group, THREE.Group] {
+export function buildGalleryWalls(probe: THREE.CubeCamera, readout: THREE.Texture): [THREE.Group, THREE.Group] {
 	const wall = new THREE.Group()
 	const batches = new Map<THREE.Material, THREE.BufferGeometry[]>()
 	function add(geometry: THREE.BufferGeometry, material: THREE.Material) {
@@ -149,6 +149,7 @@ export function buildGalleryWalls(probe: THREE.CubeCamera): [THREE.Group, THREE.
 	const edge = new THREE.MeshStandardMaterial({ color: 0xa9b4c7, metalness: 0.27, roughness: 0.41 })
 	const sill = new THREE.MeshStandardMaterial({ color: 0x85869a, roughness: 0.64 })
 	const hood = new THREE.MeshPhongMaterial({ color: 0x39447a, emissive: 0x0a1030, specular: 0x39446b, shininess: 32 })
+	const lampGlass = new THREE.MeshBasicMaterial({ color: 0x8ccfff, toneMapped: false })
 	const backing = new THREE.MeshBasicMaterial({ color: 0x111829 })
 	const diffuser = new THREE.MeshBasicMaterial({ fog: false, color: 0xeef3fb, map: paintedStrip([
 		[0, "#667e9b"], [0.07, "#a5bace"], [0.24, "#d4e2e8"], [0.48, "#c0d9e1"],
@@ -165,6 +166,9 @@ export function buildGalleryWalls(probe: THREE.CubeCamera): [THREE.Group, THREE.
 	const end = length / 2
 	add(new THREE.PlaneGeometry(length, 8.86).translate(0, 3.90, -0.31), backing)
 	add(new THREE.PlaneGeometry(length - 0.14, 4.25).translate(0, 6.14, -0.055), ribbon)
+	// Only the upper strip is a display. The lower glazing reflects the physical room.
+	const ribbonInk = new THREE.MeshBasicMaterial({ map: readout, fog: false, transparent: true, depthWrite: false })
+	add(new THREE.PlaneGeometry(length - 0.26, 1.06).translate(0, 5.60, -0.050), ribbonInk)
 	add(new THREE.PlaneGeometry(length - 0.10, 2.64).translate(0, 2.06, -0.22), diffuser)
 	add(new THREE.PlaneGeometry(length, 2.24).rotateX(-Math.PI / 2).translate(0, 0.545, 1.55), spill)
 	box(gasket, 0, 3.25, 0.01, length, 0.14, 0.38)
@@ -184,6 +188,12 @@ export function buildGalleryWalls(probe: THREE.CubeCamera): [THREE.Group, THREE.
 		box(gasket, x, 2.05, -0.044, 0.102, 2.50, 0.30)
 		box(metal, x, 2.02, 0.086, 0.071, 2.55, 0.17)
 		box(edge, x, 2.02, 0.17, 0.052, 2.55, 0.014)
+		// Slits along the sloped canopy form two receding rows when seen from the bridge.
+		if (i > 0 && i < bays) {
+			const slope = -Math.atan2(0.14, 0.83)
+			add(new THREE.PlaneGeometry(0.112, 0.70).rotateX(slope).translate(x, 4.09, 0.209), gasket)
+			add(new THREE.PlaneGeometry(0.055, 0.58).rotateX(slope).translate(x, 4.09, 0.213), lampGlass)
+		}
 	}
 	for (let i = 0; i < bays; i += 4) {
 		const x = start + i * pitch + 0.012
@@ -194,7 +204,7 @@ export function buildGalleryWalls(probe: THREE.CubeCamera): [THREE.Group, THREE.
 	}
 	for (const [material, parts] of batches) {
 		const mesh = new THREE.Mesh(mergeGeometries(parts)!, material)
-		if (material !== coating && material !== spill) mesh.layers.enable(GLAZING_REFLECTION_LAYER)
+		if (material !== coating && material !== spill && material !== ribbonInk) mesh.layers.enable(GLAZING_REFLECTION_LAYER)
 		wall.add(mesh)
 		for (const geometry of parts) geometry.dispose()
 	}

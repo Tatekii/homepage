@@ -1,26 +1,34 @@
 import * as THREE from "three"
+import { modelMeterFraction } from "../sandbox/LocalModelClient"
 import { CommandCrew } from "./commandCrew"
 import { CommandDisplays } from "./commandDisplays"
 import { CommandLighting } from "./commandLighting"
+import { createTerminalGlass } from "./terminalGlass"
 import { buildGalleryWalls, GLAZING_REFLECTION_LAYER, upperWallReturn } from "./commandGalleryWalls"
 import { BridgeLift } from "./bridgeLift"
 import { createMagiIndicator, getMagiStates, MAGI_ROLES, type MagiRole, type MagiIndicator } from "./magiIndicators"
 import { getCommandView, type CommandView } from "./commandViews"
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js"
 import type { AgentSimulator, TraceSnapshot } from "../agent/AgentSimulator"
-import { toLoopPhase, type LoopPhase } from "../thread/ThreadGraph"
-import type { CommandStage, StageCallbacks } from "./CommandStage"
+import { toLoopPhase, type LoopPhase, type ModuleSlotId } from "../thread/ThreadGraph"
+import { CREW_GROUPS, CREW_TASKS, LIGHTING_MODES, PROJECTION_LAYERS,
+	type CommandStage, type ProjectionLayer, type SceneAction, type SceneResult, type SceneSnapshot, type StageCallbacks } from "./CommandStage"
 import {
 	COL_BG,
 	buildCommandBasin,
 	buildCommandTower,
 	buildViceConsoleBay,
-	makeDiamondWallTexture,
-	makeEmergencyHexTexture,
+	type DeskMeters,
 	makeHeatTerrainMaterial,
-	makeHoloGridTexture,
 	makeToonGradient,
 } from "./nervBuilders"
+
+// Each column holds a recorded transfer across the module lanes. The last column
+// is reserved for the current gates, even before the first visitor command.
+const TRACE_COLUMNS = 16
+const TRACE_LANES: Record<ModuleSlotId, number> = { context: 0, "soc-core": 1, vfs: 2, sandbox: 3, worker: 4, scene: 5 }
+const rowCount = Object.keys(TRACE_LANES).length
+const elapsedFraction = (ms = 0) => Math.min(1, Math.log1p(Math.max(0, ms)) / Math.log1p(2000))
 
 /** Folded perimeter flange and deep inner reveal. The opening is clear through the frame. */
 function screenSurround(width: number, height: number, lip: number, depth: number): THREE.BufferGeometry {
@@ -88,46 +96,9 @@ function endWallShell(cladding: THREE.Material, front: boolean): THREE.Group {
 }
 
 /** Four recessed picture windows share one sky, sampled at their positions on the rear wall. */
-function buildRearScreens(cladding: THREE.Material): THREE.Group {
+function buildRearScreens(cladding: THREE.Material, texture: THREE.Texture): THREE.Group {
 	const wall = endWallShell(cladding, false)
 
-	const sky = document.createElement("canvas")
-	sky.width = 768
-	sky.height = 192
-	const ctx = sky.getContext("2d")!
-	const dusk = ctx.createLinearGradient(0, 0, 0, sky.height)
-	for (const [offset, color] of [[0, "#25386b"], [0.38, "#6388bc"], [0.68, "#adc9dc"],
-		[0.77, "#d1ced0"], [1, "#697a9b"]] as const) dusk.addColorStop(offset, color)
-	ctx.fillStyle = dusk
-	ctx.fillRect(0, 0, sky.width, sky.height)
-	// Long, low cloud banks carry across the breaks between screens.
-	for (const [level, amplitude, phase, color] of [[0.32, 4, 2, "#a9bad538"],
-		[0.56, 5, 0, "#c4cddd50"], [0.76, 7, 3, "#8293b0"], [0.89, 4, 6, "#687b99"]] as const) {
-		ctx.beginPath()
-		for (let x = 0; x <= sky.width; x += 2) {
-			const y = level * sky.height + amplitude * (Math.sin(x * 0.016 + phase) +
-				0.32 * Math.sin(x * 0.057 - phase) + 0.18 * Math.sin(x * 0.105 + phase))
-			if (x === 0) ctx.moveTo(x, y)
-			else ctx.lineTo(x, y)
-		}
-		ctx.lineTo(sky.width, sky.height)
-		ctx.lineTo(0, sky.height)
-		ctx.fillStyle = color
-		ctx.fill()
-	}
-	// Small separated wisps give the upper screens a sense of distance.
-	ctx.fillStyle = "#e1e8f0a0"
-	for (const [x, y, w, h] of [[177, 54, 80, 6], [234, 49, 38, 3], [443, 71, 83, 5],
-		[547, 44, 46, 4], [59, 114, 69, 4], [616, 106, 81, 5]]) {
-		ctx.beginPath()
-		ctx.moveTo(x, y)
-		ctx.bezierCurveTo(x + w * 0.24, y, x + w * 0.44, y - h * 1.3, x + w * 0.55, y - h)
-		ctx.bezierCurveTo(x + w * 0.67, y - h * 1.5, x + w * 0.81, y - h * 0.5, x + w, y - h * 0.7)
-		ctx.quadraticCurveTo(x + w * 0.51, y + h * 0.3, x, y)
-		ctx.fill()
-	}
-	const texture = new THREE.CanvasTexture(sky)
-	texture.colorSpace = THREE.SRGBColorSpace
 	const skyMaterial = new THREE.MeshBasicMaterial({ map: texture })
 	const frame = screenSurround(4.02, 1.54, 0.145, 0.18)
 	const metal = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.23, roughness: 0.80 })
@@ -151,13 +122,22 @@ function buildRearScreens(cladding: THREE.Material): THREE.Group {
 	return wall
 }
 
-function buildFrontWall(cladding: THREE.Material): THREE.Group {
+function buildFrontWall(cladding: THREE.Material, glass: ReturnType<typeof createTerminalGlass>): THREE.Group {
 	const wall = endWallShell(cladding, true)
-	// Leave a slim reveal around the forward projection.
-	const frame = new THREE.Mesh(screenSurround(17.00, 7.06, 0.17, 0.12),
-		new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.16, roughness: 0.84 }))
-	frame.position.y = 5.65
-	wall.add(frame)
+	const { width, height } = glass.geometry.parameters
+	const cabinet = new THREE.Group()
+	cabinet.name = "Lower terminal cabinet"
+	// The sill sits above the basin floor; wall-local +Z faces the command bridge.
+	cabinet.position.set(0, 3.25, 0.27)
+	cabinet.rotation.x = THREE.MathUtils.degToRad(-3)
+	const chassis = new THREE.Mesh(new THREE.BoxGeometry(width + 0.32, height + 0.32, 0.52),
+		new THREE.MeshStandardMaterial({ color: 0x222836, roughness: 0.86 }))
+	chassis.position.z = -0.26
+	const bezel = new THREE.Mesh(screenSurround(width, height, 0.16, 0.11),
+		new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.22, roughness: 0.76 }))
+	glass.position.z = 0.036
+	cabinet.add(chassis, bezel, glass)
+	wall.add(cabinet)
 	return wall
 }
 
@@ -181,6 +161,7 @@ export class Magi3DScene implements CommandStage {
 	private view: CommandView
 
 	private readonly displays: CommandDisplays
+	private readonly terminalGlass: ReturnType<typeof createTerminalGlass>
 	private readonly lighting: CommandLighting
 	private readonly glazingTarget = new THREE.WebGLCubeRenderTarget(128, {
 		generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter,
@@ -189,7 +170,9 @@ export class Magi3DScene implements CommandStage {
 	private readonly crew: CommandCrew
 	private readonly lift: BridgeLift
 	private readonly instruments: Record<MagiRole, MagiIndicator>
-	private readonly emergencyHexMats: THREE.MeshBasicMaterial[] = []
+	private readonly deskMeters: DeskMeters = { model: [], context: [], tools: [] }
+	private readonly traceField = new THREE.DataTexture(new Uint8Array(TRACE_COLUMNS * rowCount * 4), TRACE_COLUMNS, rowCount)
+	private readonly holograms: Record<Exclude<ProjectionLayer, "all">, THREE.Object3D>
 	private readonly reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)")
 	private readonly press = new THREE.Vector2()
 	private readonly picker = new THREE.Raycaster()
@@ -256,20 +239,16 @@ export class Magi3DScene implements CommandStage {
 		const probe = new THREE.CubeCamera(0.10, 64, this.glazingTarget)
 		probe.position.set(0, 3.5, -1.3)
 		probe.layers.set(GLAZING_REFLECTION_LAYER)
-		const [leftWall, rightWall] = buildGalleryWalls(probe)
+		const [leftWall, rightWall] = buildGalleryWalls(probe, this.displays.ribbon)
 		const cladding = new THREE.MeshBasicMaterial({ color: 0x10182a })
-		const rearWall = buildRearScreens(cladding)
-		const frontWall = buildFrontWall(cladding)
+		const rearWall = buildRearScreens(cladding, this.displays.rear)
+		this.displays.main.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
+		this.terminalGlass = createTerminalGlass(16.6, 6.8, this.displays.main)
+		const frontWall = buildFrontWall(cladding, this.terminalGlass)
 		this.scene.add(leftWall, rightWall, rearWall, frontWall)
 		this.lighting = new CommandLighting(this.scene, { leftWall, rightWall, rearWall, frontWall })
-		// The forward projection floats off its recessed, dark surround.
-		const missionScreen = new THREE.Mesh(new THREE.PlaneGeometry(16.6, 6.8),
-			new THREE.MeshBasicMaterial({ map: this.displays.main, transparent: true, opacity: 0.96, fog: false }))
-		missionScreen.position.set(0, 5.65, 11.7)
-		this.scene.add(missionScreen)
-
 		this.lift = new BridgeLift(this.toonMap)
-		const tower = buildCommandTower(this.toonMap, this.instruments, this.crew, this.lift)
+		const tower = buildCommandTower(this.toonMap, this.instruments, this.crew, this.lift, this.displays.chart)
 		tower.position.set(0, -0.52, -8.65)
 		this.scene.add(tower)
 
@@ -280,56 +259,43 @@ export class Magi3DScene implements CommandStage {
 			screen.rotation.set(THREE.MathUtils.degToRad(pitch), yaw, 0, "YXZ")
 		}
 
-		// The front display turns into the far gallery at the corner of the pit.
-		faceBridge(missionScreen, -3)
+		// The clipped upper field shares the bridge axis. Its lower edge clears the terminal bezel.
 		const diamondWall = new THREE.Mesh(
-			new THREE.PlaneGeometry(14.8, 6.1),
+			new THREE.PlaneGeometry(14.8, 3.7),
 			new THREE.MeshBasicMaterial({
-				map: makeDiamondWallTexture(),
-				opacity: 0.92,
+				map: this.displays.diamond,
+				opacity: 0.80,
 				fog: false,
 				transparent: true,
 				depthWrite: false,
 			}),
 		)
-		diamondWall.position.set(chartTable.x, 6.1, 10.95)
+		diamondWall.position.set(0, 8.77, 10.75)
 		faceBridge(diamondWall, -8)
 		this.scene.add(diamondWall)
 
 		// ── Iconic Slanted Amber Holographic Coordinate Matrix Hanging Over Center-Back Pit (Ref #1) ──
-		const gridGeometry = new THREE.PlaneGeometry(6.3, 8.4)
+		const gridGeometry = new THREE.PlaneGeometry(4.6, 5.8)
 		const holoGrid = new THREE.Mesh(
 			gridGeometry,
 			new THREE.MeshBasicMaterial({
-				map: makeHoloGridTexture(8, 10),
-				color: 0xffca71,
+				map: this.displays.grid,
 				transparent: true,
-				opacity: 0.90,
+				opacity: 0.78,
 				fog: false,
 				side: THREE.DoubleSide,
 				depthWrite: false,
 			}),
 		)
-		holoGrid.position.set(chartTable.x, 5.22, 3.48)
+		holoGrid.position.set(-3.65, 5.75, 4.1)
 		faceBridge(holoGrid, -25)
 		this.scene.add(holoGrid)
 
-		this.scene.add(buildViceConsoleBay(-6.48, 8.6, this.instruments, this.toonMap, this.crew, chartTable))
-		this.scene.add(buildViceConsoleBay(6.48, 8.6, this.instruments, this.toonMap, this.crew, chartTable))
-
-		// ── Floating `EMERGENCY` Hexagonal Alert Plaques (ONLY shown on real Error!) ──
-		const emergencyTex = makeEmergencyHexTexture()
-		for (const [ex, ey, ez] of [[-6.8, 4.2, 11.8], [-5.6, 6.5, 11.8], [5.6, 6.5, 11.8], [6.8, 4.2, 11.8]] as const) {
-			const emMat = new THREE.MeshBasicMaterial({ map: emergencyTex, transparent: true, opacity: 0, depthWrite: false })
-			this.emergencyHexMats.push(emMat)
-			const em = new THREE.Mesh(new THREE.PlaneGeometry(1.32, 1.32), emMat)
-			em.position.set(ex, ey, ez)
-			faceBridge(em, -12)
-			this.scene.add(em)
-		}
+		this.scene.add(buildViceConsoleBay(-6.48, 8.6, this.instruments, this.toonMap, this.crew, chartTable, this.deskMeters))
+		this.scene.add(buildViceConsoleBay(6.48, 8.6, this.instruments, this.toonMap, this.crew, chartTable, this.deskMeters))
 
 		// ── Calibrated Central Tactile Projections (Orange-Red Contour Heat Slice + Emerald Vector Terrain) ──
-		const heatGeo = new THREE.PlaneGeometry(8.3, 7.8, 80, 64)
+		const heatGeo = new THREE.PlaneGeometry(8.3, 6.2, 80, 64)
 		const hPos = heatGeo.attributes.position
 		for (let i = 0; i < hPos.count; i++) {
 			const hx = hPos.getX(i)
@@ -338,10 +304,13 @@ export class Magi3DScene implements CommandStage {
 				+ Math.sin(hx * 2.9 - hy * 2.1) * 0.08 + Math.cos(hx * 6.2 + hy * 3.6) * 0.035)
 		}
 		heatGeo.computeVertexNormals()
-		const heatSlab = new THREE.Mesh(heatGeo, makeHeatTerrainMaterial())
-		heatGeo.scale(1.22, 1, 1)
-		heatSlab.position.set(chartTable.x, 2.68, 5.95)
-		faceBridge(heatSlab, -74)
+		this.traceField.minFilter = this.traceField.magFilter = THREE.LinearFilter
+		const heatSlab = new THREE.Mesh(heatGeo, makeHeatTerrainMaterial(this.traceField))
+		heatSlab.name = "Tool latency contours"
+		// The far edge stays below the terminal transcript when viewed down the bridge axis.
+		heatGeo.scale(1.14, 1, 1)
+		heatSlab.position.set(chartTable.x, 2.20, 3.25)
+		faceBridge(heatSlab, -76)
 		this.scene.add(heatSlab)
 
 		// Keep the low survey layer inside the clear span between the two balcony noses.
@@ -364,8 +333,28 @@ export class Magi3DScene implements CommandStage {
 			}
 		}
 		terrainGeo.setIndex(lines)
-		const terrainMesh = new THREE.LineSegments(terrainGeo,
-			new THREE.LineBasicMaterial({ color: 0x71ee96, transparent: true, opacity: 0.64 }))
+		const terrainMesh = new THREE.LineSegments(terrainGeo, new THREE.ShaderMaterial({
+			uniforms: { trace: { value: this.traceField } },
+			transparent: true, depthWrite: false,
+			vertexShader: `
+				uniform sampler2D trace;
+				varying vec3 signal;
+				void main() {
+					signal = texture2D(trace, uv).rgb;
+					float elevation = position.z + 0.74 * signal.r + 0.19 * signal.g;
+					gl_Position = projectionMatrix * modelViewMatrix * vec4(position.xy, elevation, 1.0);
+				}`,
+			fragmentShader: `
+				varying vec3 signal;
+				void main() {
+					vec3 ink = mix(vec3(0.16, 0.77, 0.30), vec3(0.42, 1.0, 0.75), signal.r);
+					ink = mix(ink, vec3(1.0, 0.19, 0.12), signal.b);
+					gl_FragColor = vec4(ink, 0.58 + 0.4 * signal.r);
+					#include <colorspace_fragment>
+				}`,
+		}))
+		terrainMesh.name = "Module traffic survey"
+		this.holograms = { grid: holoGrid, diamond: diamondWall, heat: heatSlab, traffic: terrainMesh }
 
 		terrainMesh.position.set(chartTable.x, 0.87, 4.95)
 		faceBridge(terrainMesh, -83)
@@ -381,8 +370,8 @@ export class Magi3DScene implements CommandStage {
 				part.layers.enable(GLAZING_REFLECTION_LAYER)
 			}
 		})
-		// Capture only architectural masses and fixed projection layers. The pane coating,
-		// personnel and live instruments stay out of the single, softly filtered reflection.
+		// The coated windows reflect the room and the large projections. Tiny console faces
+		// and moving personnel are below the probe's resolution at this distance.
 		for (const surface of [basin, frontWall, rearWall, holoGrid, diamondWall, heatSlab, terrainMesh]) {
 			surface.traverse(part => part.layers.enable(GLAZING_REFLECTION_LAYER))
 		}
@@ -397,7 +386,6 @@ export class Magi3DScene implements CommandStage {
 			this.lighting.updateCutaway(this.camera.position.x, this.camera.position.z)
 			this.renderer.shadowMap.needsUpdate = true
 		}
-		this.refreshGlazing()
 		this.container.appendChild(this.renderer.domElement)
 		this.renderer.domElement.addEventListener("webglcontextlost", this.handleContextLoss)
 		this.renderer.domElement.addEventListener("webglcontextrestored", this.refreshGlazing)
@@ -451,13 +439,60 @@ export class Magi3DScene implements CommandStage {
 
 	private applyTrace(snap: TraceSnapshot): void {
 		this.displays.update(snap)
+		this.updateProjectionData(snap)
 		const latest = snap.events.at(-1)
 		this.livePhase = latest ? toLoopPhase(latest) : "idle"
 		const states = getMagiStates(snap)
 		for (const role of MAGI_ROLES) this.instruments[role].setState(states[role])
 		this.fault = Boolean(latest?.isError || latest?.status === "error" || snap.gate.sandbox === "error" || snap.gate.model.phase === "error")
-		for (const panel of this.emergencyHexMats) panel.opacity = this.fault ? 0.85 : 0
 		this.callbacks.onTraceUpdate?.(snap)
+	}
+
+	private updateProjectionData(snap: TraceSnapshot): void {
+		const cells = this.traceField.image.data as Uint8Array
+		cells.fill(0)
+		function write(column: number, lane: number, traffic: number, duration = 0, fault = false) {
+			const i = (lane * TRACE_COLUMNS + column) * 4
+			cells[i] = Math.round(255 * traffic)
+			cells[i + 1] = Math.round(255 * duration)
+			cells[i + 2] = fault ? 255 : 0
+		}
+		const history = snap.events.slice(-(TRACE_COLUMNS - 1))
+		for (const [i, event] of history.entries()) {
+			const x = Math.round(i * (TRACE_COLUMNS - 2) / Math.max(1, history.length - 1))
+			const from = TRACE_LANES[event.fromModule], to = TRACE_LANES[event.toModule]
+			for (let lane = Math.min(from, to); lane <= Math.max(from, to); lane++) write(x, lane, 0.38)
+			write(x, TRACE_LANES[event.moduleId], 1, elapsedFraction(event.latencyMs), !!event.isError || event.status === "error")
+		}
+		const { model, sandbox, probe } = snap.gate
+		const liveColumn = TRACE_COLUMNS - 1
+		// Unknown Content-Length uses an absolute, logarithmic KiB meter (full scale 1 GiB).
+		// A generating model instead measures the number of tokens used in its current budget.
+		const transfer = model.transfer
+		const modelLevel = modelMeterFraction(model) ?? (transfer ? Math.log2(1 + transfer.loaded / 1024) / 20 : 0)
+		const level = {
+			model: THREE.MathUtils.clamp(modelLevel, 0, 1), context: Math.min(1, snap.contextCount / 16),
+			tools: Math.min(1, snap.events.filter(e => e.phase === "act").length / 8),
+		}
+		write(liveColumn, TRACE_LANES.context, level.context)
+		write(liveColumn, TRACE_LANES["soc-core"], level.model, level.model, model.phase === "error")
+		write(liveColumn, TRACE_LANES.sandbox, probe === "iframe" || sandbox === "ready" ? 1 : 0, 0, sandbox === "error")
+		write(liveColumn, TRACE_LANES.worker, probe === "worker" ? 1 : 0)
+		this.traceField.needsUpdate = true
+
+		// Two physical needles per station: transfer/tokens, context or calls, and the
+		// last measured duration on that circuit. Most short calls occupy the lower scale.
+		const latency = { model: 0, context: 0, tools: 0 }
+		for (const event of snap.events) {
+			const role = event.moduleId === "soc-core" ? "model" : event.moduleId === "context" ? "context" : "tools"
+			if (event.latencyMs !== undefined) latency[role] = elapsedFraction(event.latencyMs)
+		}
+		for (const role of MAGI_ROLES) {
+			for (const meter of this.deskMeters[role]) {
+				meter.level.rotation.z = 2.35 - 4.70 * level[role]
+				meter.latency.rotation.z = 2.35 - 4.70 * latency[role]
+			}
+		}
 	}
 
 	public start(): void {
@@ -474,11 +509,17 @@ export class Magi3DScene implements CommandStage {
 		const dt = Math.min(elapsed, 0.1)
 		this.lastTick = now
 
+		const previous = this.lastSnap
 		if (this.simulator.consumeDirty() || !this.lastSnap) {
 			this.lastSnap = this.simulator.getSnapshot()
 			this.applyTrace(this.lastSnap)
 		}
 		const snap = this.lastSnap
+		const frame = this.callbacks.readTerminal?.()
+		if (frame) this.displays.updateTerminal(frame, snap.gate)
+		// The reflection samples the newly painted glass only when the runtime settles.
+		if (snap !== previous && (!previous || (!snap.running && !snap.replaying && (previous.events.at(-1) !== snap.events.at(-1) ||
+			previous.gate.sandbox !== snap.gate.sandbox || previous.gate.model.phase !== snap.gate.model.phase)))) this.refreshGlazing()
 
 		this.controls.update()
 		this.lift.update(elapsed, this.reducedMotion.matches)
@@ -508,6 +549,64 @@ export class Magi3DScene implements CommandStage {
 		return true
 	}
 
+	public getSceneSnapshot(): SceneSnapshot {
+		const eye = this.camera.position.toArray(), target = this.controls.target.toArray()
+		const calibrated = eye.every((v, i) => Math.abs(v - this.view.eye[i]) < 0.001 && Math.abs(target[i] - this.view.target[i]) < 0.001)
+		const visible = PROJECTION_LAYERS.filter(key => key !== "all" && this.holograms[key].visible)
+		return { renderer: "3d", view: calibrated ? this.view.id : "orbit", camera: { eye, target }, lift: this.lift.state, cabin: this.lift.cabin,
+			projection: visible.length === 1 ? visible[0] : "all", lighting: this.lighting.mode, crew: this.crew.read() }
+	}
+
+	public executeScene(action: SceneAction): SceneResult {
+		let ok = true, text = ""
+		switch (action.type) {
+			case "inspect": break
+			case "view":
+				if (action.id === "reset") this.resetCamera()
+				else ok = this.showView(action.id)
+				text = ok ? "Camera · " + this.view.id : "Unknown camera view."
+				break
+			case "lift": {
+				const started = this.lift.activate()
+				text = started ? "Bridge lift · up." : "Bridge lift already in service · " + this.lift.state + "."
+				break
+			}
+			case "crew":
+				ok = (action.group === "all" || CREW_GROUPS.includes(action.group)) && CREW_TASKS.includes(action.task)
+				if (ok) this.crew.assign(action.group, action.task, this.lastSnap?.running ? this.livePhase : "idle", this.fault, this.reducedMotion.matches)
+				text = ok ? "Crew assignment · " + action.group + " · " + action.task : "Unknown crew group or assignment."
+				break
+			case "projection":
+				ok = PROJECTION_LAYERS.includes(action.layer)
+				if (ok) {
+					for (const [name, panel] of Object.entries(this.holograms)) panel.visible = action.layer === "all" || name === action.layer
+					this.refreshGlazing()
+				}
+				text = ok ? "Projection · " + action.layer : "Unknown projection layer."
+				break
+			case "lighting":
+				ok = LIGHTING_MODES.includes(action.mode)
+				if (ok) { this.lighting.setMode(action.mode); this.refreshGlazing() }
+				text = ok ? "Room lighting · " + action.mode : "Unknown lighting mode."
+				break
+			default: ok = false; text = "Unknown scene action."
+		}
+		const scene = this.getSceneSnapshot()
+		if (action.type === "inspect") {
+			text = "3D · view " + scene.view + " · lift " + scene.lift + " · projection " + scene.projection + " · lighting " + scene.lighting
+			if (scene.view === "orbit" && scene.camera) text += " · eye " + scene.camera.eye.map(v => v.toFixed(2)).join(", ")
+		}
+		if (action.type === "inspect" || (ok && action.type === "crew")) {
+			for (const crew of scene.crew) {
+				if (action.type === "crew" && action.group !== "all" && action.group !== crew.group) continue
+				const poses = [crew.working && crew.working + " operating", crew.reporting && crew.reporting + " reporting",
+					crew.observing && crew.observing + " observing", crew.walking && crew.walking + " walking"].filter(Boolean).join(", ")
+				text += "\n" + crew.group + " ×" + crew.count + " · " + crew.task + " · " + poses
+			}
+		}
+		return { ok, text, scene }
+	}
+
 	public callLift(): boolean {
 		this.showView("lift")
 		this.lift.activate()
@@ -531,7 +630,10 @@ export class Magi3DScene implements CommandStage {
 		this.crew.dispose()
 		this.lift.dispose()
 		for (const role of MAGI_ROLES) this.instruments[role].dispose()
+		this.terminalGlass.geometry.dispose()
+		this.terminalGlass.material.dispose()
 		this.displays.dispose()
+		this.traceField.dispose()
 		this.glazingTarget.dispose()
 		this.toonMap.dispose()
 		this.renderer.dispose()

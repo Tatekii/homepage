@@ -1,4 +1,5 @@
 import * as THREE from "three"
+import type { LightingMode } from "./CommandStage"
 
 interface PerimeterWalls {
 	leftWall: THREE.Group
@@ -9,9 +10,21 @@ interface PerimeterWalls {
 
 // Fixed architectural lighting. The galleries open on the camera side of the cutaway.
 export class CommandLighting {
+	private readonly ambient = new THREE.HemisphereLight(0x8b9ecc, 0x282032, 0.78)
+	private readonly key = new THREE.DirectionalLight(0xf3dcce, 1.86)
+
+	get mode(): LightingMode {
+		return this.key.intensity > 1.86 ? "work" : this.key.intensity < 1.86 ? "dim" : "normal"
+	}
+
+	setMode(mode: LightingMode): void {
+		this.ambient.intensity = mode === "work" ? 1.12 : mode === "dim" ? 0.32 : 0.78
+		this.key.intensity = mode === "work" ? 2.48 : mode === "dim" ? 0.70 : 1.86
+	}
+
 	constructor(scene: THREE.Scene, private readonly walls: PerimeterWalls) {
-		scene.add(new THREE.HemisphereLight(0x8b9ecc, 0x282032, 0.78))
-		const key = new THREE.DirectionalLight(0xf3dcce, 1.86)
+		scene.add(this.ambient)
+		const key = this.key
 		key.position.set(7, 13, 6)
 		key.castShadow = true
 		key.shadow.mapSize.set(1024, 1024)

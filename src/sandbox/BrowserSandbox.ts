@@ -1,4 +1,5 @@
 import { IDENTITY, PORTFOLIO_TARGETS, PROFILE, type SocialLink } from "../config/identity"
+import controlRoomSkill from "../agent/skills/control-room/SKILL.md?raw"
 
 export interface VfsEntry {
 	readonly path: string
@@ -24,6 +25,7 @@ export interface WorkerExecResult {
 }
 
 const VFS_ENTRIES: readonly VfsEntry[] = [
+	{ path: "/workspace/skills/control-room/SKILL.md", kind: "skill", content: controlRoomSkill },
 	{
 		path: "/workspace/portfolio.json",
 		kind: "json",
@@ -67,9 +69,8 @@ const VFS_ENTRIES: readonly VfsEntry[] = [
 		kind: "skill",
 		content: [
 			"# js-probe",
-			"Evaluate untrusted JS strictly inside <iframe sandbox='allow-scripts'>.",
-			"CSP: default-src 'none'; script-src 'unsafe-inline' (no unsafe-eval).",
-			"Destroy iframe immediately after reply.",
+			"Evaluate numeric arithmetic using sandbox.calculate. Accept numbers, parentheses and arithmetic operators.",
+			"Return the expression and the result from the isolated iframe.",
 		].join("\n"),
 	},
 	{
@@ -229,6 +230,8 @@ export interface PortfolioResult {
 	ok: boolean
 	text: string
 	ms: number
+	choices?: readonly string[]
+	workerMs?: number
 	link?: SocialLink
 	projects?: readonly PortfolioProject[]
 	project?: PortfolioProject
@@ -324,7 +327,8 @@ switch (input.command) {
     throw new Error("Unknown portfolio command.");
 }`
 
-export async function executePortfolioRequest(request: PortfolioRequest, onWorkerDispatch?: () => boolean): Promise<PortfolioResult> {
+export async function executePortfolioRequest(request: PortfolioRequest, onWorkerDispatch?: (iframeMs: number) => boolean): Promise<PortfolioResult> {
+	const start = performance.now()
 	const input = request.command === "email" ? { ...request, project: request.project?.trim().toLowerCase() }
 		: "target" in request ? { ...request, target: request.target.trim().toLowerCase() } : request
 	const res = await execInIframeSandbox(portfolioProgram, 2400, input)
@@ -332,12 +336,12 @@ export async function executePortfolioRequest(request: PortfolioRequest, onWorke
 	if (!res.parentBlocked || res.origin !== "null") return { ok: false, text: "Sandbox isolation check failed.", ms: res.ms }
 	const reply = JSON.parse(res.result)
 	if (request.command === "scan") {
-		if (onWorkerDispatch && !onWorkerDispatch()) return { ok: false, text: "Command cancelled.", ms: res.ms }
+		if (onWorkerDispatch && !onWorkerDispatch(res.ms)) return { ok: false, text: "Command cancelled.", ms: res.ms }
 		const worker = await execInEphemeralWorker("portfolio.scan", reply.snapshot)
-		const ms = res.ms + worker.ms
-		if (!worker.ok) return { ok: false, text: worker.stdout, ms }
+		const ms = performance.now() - start
+		if (!worker.ok) return { ok: false, text: worker.stdout, ms, workerMs: worker.ms }
 		const bytes = new TextEncoder().encode(reply.snapshot).byteLength
-		return { ok: true, ms, text: [
+		return { ok: true, ms, workerMs: worker.ms, text: [
 			"Opaque iframe · origin " + res.origin + " · parent DOM blocked · " + res.ms + " ms",
 			"Worker · " + reply.files + " public VFS files · " + bytes + " bytes · " + worker.ms + " ms",
 			"SHA-256 " + worker.sha256,
@@ -367,10 +371,11 @@ export interface SandboxProbeResult {
  * Runs a real end-to-end isolation self-test across BOTH
  * the opaque-origin <iframe> sandbox and an ephemeral Web Worker.
  */
-export async function probeBrowserSandbox(): Promise<SandboxProbeResult> {
+export async function probeBrowserSandbox(onWorker?: () => void): Promise<SandboxProbeResult> {
 	const iframeRes = await execInIframeSandbox(
 		"const p = JSON.parse(VFS['/workspace/profile.json']); console.log('probe-ok'); return p.name + ':' + self.origin;",
 	)
+	onWorker?.()
 	const workerRes = await execInEphemeralWorker("sandbox-probe", `probe:${iframeRes.origin}:${iframeRes.result}`)
 	const ok = iframeRes.ok && iframeRes.origin === "null" && iframeRes.parentBlocked && workerRes.ok
 	const detail = ok

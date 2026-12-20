@@ -1,6 +1,5 @@
 import { MODEL_NAME } from "../config/localModel"
 import {
-	execInEphemeralWorker,
 	execInIframeSandbox,
 	executePortfolioRequest,
 	probeBrowserSandbox,
@@ -8,15 +7,29 @@ import {
 	type PortfolioContext,
 	type PortfolioRequest,
 	type PortfolioResult,
-	VFS_FILES,
 } from "../sandbox/BrowserSandbox"
 import { LocalModelClient, type LocalModelStatus } from "../sandbox/LocalModelClient"
-import type { LoopEvent, RuntimeGate, StepMode } from "../thread/ThreadGraph"
-import { playgroundChoices, queryWords, toolInstruction } from "./playground"
-import type { CommandStage } from "../engine/CommandStage"
-import { planPortfolioTurn } from "./portfolioConversation"
+import type { LoopEvent, ModuleSlotId, RuntimeGate, StepMode } from "../thread/ThreadGraph"
+import { nextPlaygroundAction, type Operation } from "./playground"
+import type { SkillQuery } from "./skillSelection"
+import type { CommandStage, SceneAction, SceneSnapshot } from "../engine/CommandStage"
 
 type VisitResult = PortfolioResult & { request?: PortfolioRequest }
+
+interface PendingChoice {
+	prompt: string
+	remaining: string[]
+	start: number
+	question: string
+	label: string
+	options: readonly string[]
+	titles: readonly string[]
+	answers: Map<string, string>
+	observations: string[]
+	executed: Operation[]
+	history: readonly string[]
+	lastResult?: VisitResult
+}
 
 export interface TraceSnapshot {
 	prompt: string
@@ -30,35 +43,21 @@ export interface TraceSnapshot {
 	contextCount: number
 }
 
-export const QUICK_PROMPTS: readonly { label: string; prompt: string }[] = [
-	{ label: "Self-Heal Loop", prompt: "Fix & verify buggy profile script in sandbox" },
-	{ label: "Profile Audit", prompt: "Inspect Siyn Ma profile & verify browser sandbox" },
-	{ label: "JS Probe", prompt: "2**32" },
-]
+const cancelled: VisitResult = { ok: false, text: "Command cancelled.", ms: 0 }
 
-function isModelDrift(text: string): boolean {
-	const t = text.trim().toLowerCase()
-	if (!t) return true
-	return /sorry for the misunderstanding|as a local ai|as an ai|not a web developer|provide a simple question|what's your data about|i'm ready to help you with your data/.test(t)
-}
-
-function isJsExpression(raw: string): string | null {
-	const t = raw.trim()
-	if (t.toLowerCase().startsWith("js:")) return t.slice(3).trim()
-	if (/^[\d\s+\-*/().,%'"`[\]{}Math.a-zA-Z_]+$/.test(t) && /[+\-*/()[\]{}]|Math\./.test(t) && t.length <= 96) {
-		return t
-	}
-	return null
+function describeScene({ renderer, view, lift, projection, lighting, crew }: SceneSnapshot): string {
+	const assignments = crew.map(({ group, task }) => group + "=" + task).join(", ")
+	return `Room ${renderer}. Camera=${view}, elevator=${lift}, projection=${projection}, lights=${lighting}. Crew: ${assignments}.`
 }
 
 export class AgentSimulator {
-	private lastSceneAction = ""
+	private pendingChoice: PendingChoice | null = null
 	private portfolio: PortfolioContext = { projects: [], selected: null }
-	private awaitingProject: "open" | "email" | null = null
 	private events: LoopEvent[] = []
 	private replaySourceEvents: LoopEvent[] = []
 	private contextMessages: string[] = []
 	private currentPrompt = ""
+	private turnStartedAt = 0
 	private running = false
 	private replaying = false
 	private completed = false
@@ -70,6 +69,8 @@ export class AgentSimulator {
 	private eventSeq = 1
 
 	private sandboxState: RuntimeGate["sandbox"] = "idle"
+	private probe: RuntimeGate["probe"] = null
+	private sandboxProbe: RuntimeGate["sandboxProbe"] = null
 	private sandboxCheck?: Promise<boolean>
 	private sandboxDetail = "Opaque iframe + ephemeral Worker · Not verified"
 	private readonly modelClient: LocalModelClient
@@ -84,6 +85,8 @@ export class AgentSimulator {
 		const model: LocalModelStatus = { ...this.modelClient.status }
 		return {
 			sandbox: this.sandboxState,
+			probe: this.probe,
+			sandboxProbe: this.sandboxProbe,
 			sandboxDetail: this.sandboxDetail,
 			model,
 			armed: this.sandboxState === "ready" && model.phase === "ready",
@@ -93,12 +96,23 @@ export class AgentSimulator {
 	public initializeSandbox(): Promise<boolean> {
 		if (this.sandboxCheck) return this.sandboxCheck
 		this.sandboxState = "checking"
-		this.sandboxDetail = "Checking opaque iframe and Web Worker…"
+		this.sandboxProbe = null
+		this.probe = "iframe"
+		this.sandboxDetail = "Checking iframe isolation…"
 		this.dirty = true
-		this.sandboxCheck = probeBrowserSandbox()
+		this.sandboxCheck = probeBrowserSandbox(() => {
+			this.probe = "worker"
+			this.sandboxDetail = "Checking worker dispatch…"
+			this.dirty = true
+		})
+			.then(res => {
+				if (res.ok) this.sandboxProbe = { iframeMs: res.iframeMs, workerMs: res.workerMs }
+				return res
+			})
 			.catch((err: unknown) => ({ ok: false, detail: err instanceof Error ? err.message : "Sandbox unavailable." }))
-			.then((res) => {
+			.then(res => {
 				this.sandboxState = res.ok ? "ready" : "error"
+				this.probe = null
 				this.sandboxDetail = res.detail
 				if (!res.ok) this.sandboxCheck = undefined
 				this.dirty = true
@@ -108,15 +122,12 @@ export class AgentSimulator {
 	}
 
 	public initializeRuntime(): void {
+		this.loadLocalModel()
 		void this.initializeSandbox()
-		if (this.modelClient.status.phase === "idle" || this.modelClient.status.phase === "error") {
-			this.modelClient.load()
-		}
-		this.dirty = true
 	}
 
 	public loadLocalModel(): void {
-		this.initializeRuntime()
+		this.modelClient.load()
 	}
 
 	public setStepMode(mode: StepMode): void {
@@ -137,26 +148,14 @@ export class AgentSimulator {
 		resolve()
 	}
 
-	public startPrompt(prompt: string): boolean {
-		const gate = this.getGate()
-		if (!gate.armed) {
-			return false
-		}
-		const clean = prompt.trim()
-		if (!clean) return false
-
-		const gen = this.beginRun(clean)
-		void this.executeRealLoop(clean, gen)
-		return true
-	}
-
 	private beginRun(prompt: string): number {
+		this.turnStartedAt = performance.now()
+		this.pendingChoice = null
 		this.cancelWaiters()
 		this.runGen++
 		this.currentPrompt = prompt
 		this.events = []
 		this.replaySourceEvents = []
-		this.eventSeq = 1
 		this.running = true
 		this.replaying = false
 		this.completed = false
@@ -166,28 +165,36 @@ export class AgentSimulator {
 		return this.runGen
 	}
 
-	public previewPortfolioMessage(text: string) {
-		return planPortfolioTurn(text, this.portfolio, this.awaitingProject)
-	}
-
 	public async runPortfolioCommand(prompt: string, request: PortfolioRequest): Promise<PortfolioResult> {
-		this.awaitingProject = null
 		const gen = this.beginRun(prompt)
+		if (!(await this.gateStep("portfolio." + request.command, gen))) return cancelled
 		const result = await this.portfolioTool(request, gen)
 		if (gen === this.runGen) this.finishTurn(result, "Sandbox")
 		return result
 	}
 
-	private finishTurn(result: PortfolioResult, source: string) {
-		this.appendReply(1, result.text, source, result)
+	public async runSceneCommand(prompt: string, actions: readonly SceneAction[], stage: CommandStage): Promise<PortfolioResult> {
+		const gen = this.beginRun(prompt)
+		let result: PortfolioResult = { ok: false, ms: 0, text: "No scene action supplied." }
+		for (const [index, action] of actions.entries()) {
+			if (!(await this.gateStep("scene." + action.type, gen))) return cancelled
+			result = await this.playgroundTool({ kind: "scene", action }, stage, prompt, gen, index + 1)
+			if (gen !== this.runGen) return cancelled
+			if (!result.ok) break
+		}
+		this.finishTurn(result, "Control room", actions.length)
+		return result
+	}
+
+	private finishTurn(result: PortfolioResult, source: string, iteration = 1) {
+		this.appendReply(iteration, source, result)
 		this.replaySourceEvents = [...this.events]
 		this.running = false
 		this.completed = true
 		this.dirty = true
 	}
 
-	private async portfolioTool(request: PortfolioRequest, gen: number, remember = true): Promise<PortfolioResult> {
-		const cancelled = { ok: false, ms: 0, text: "Command cancelled." }
+	private async portfolioTool(request: PortfolioRequest, gen: number, iteration = 1): Promise<PortfolioResult> {
 		const ready = await this.initializeSandbox()
 		if (gen !== this.runGen) return cancelled
 		const name = "portfolio." + request.command
@@ -195,19 +202,19 @@ export class AgentSimulator {
 		let result: PortfolioResult
 		let workerId: string | undefined
 		if (ready) {
-			if (!(await this.gateStep(name, gen))) return cancelled
 			this.pushEvent({
-				id, iteration: 1, phase: "act", messageRole: "assistant", stopReason: "tool_use",
+				id, iteration, phase: "act", messageRole: "assistant", stopReason: "tool_use",
 				moduleId: "sandbox", fromModule: "soc-core", toModule: "sandbox", direction: "out",
 				badge: "TOOL", title: name, subtitle: "Opaque iframe", detail: "Reading the public workspace.",
 				status: "running", accentRole: "tools",
 			})
 			try {
-				result = await executePortfolioRequest(request, () => {
+				result = await executePortfolioRequest(request, iframeMs => {
 					if (gen !== this.runGen) return false
+					this.patchEvent(id, { status: "done", latencyMs: iframeMs })
 					workerId = this.nextId("worker")
 					this.pushEvent({
-						id: workerId, iteration: 1, phase: "act", messageRole: "assistant", stopReason: "tool_use",
+						id: workerId, iteration, phase: "act", messageRole: "assistant", stopReason: "tool_use",
 						moduleId: "worker", fromModule: "sandbox", toModule: "worker", direction: "out",
 						badge: "WORKER", title: "SHA-256", subtitle: "Public VFS snapshot", detail: "Dispatched the UTF-8 snapshot to a Web Worker.",
 						status: "running", accentRole: "tools",
@@ -218,125 +225,253 @@ export class AgentSimulator {
 				result = { ok: false, ms: 0, text: err instanceof Error ? err.message : "Sandbox unavailable." }
 			}
 			if (gen !== this.runGen) return cancelled
-			this.patchEvent(id, { status: result.ok ? "done" : "error", isError: !result.ok, latencyMs: result.ms })
-			if (workerId) this.patchEvent(workerId, { status: result.ok ? "done" : "error", isError: !result.ok })
+			this.patchEvent(workerId ?? id, { status: result.ok ? "done" : "error", isError: !result.ok,
+				latencyMs: workerId ? result.workerMs : result.ms })
 		} else {
 			result = { ok: false, ms: 0, text: this.sandboxDetail }
 		}
 		const source = workerId ? "worker" : "sandbox"
 		this.pushEvent({
-			id: this.nextId("obs"), iteration: 1, phase: "observe", messageRole: "tool_result", stopReason: null,
+			id: this.nextId("obs"), iteration, phase: "observe", messageRole: "tool_result", stopReason: null,
 			moduleId: source, fromModule: source, toModule: "context", direction: "in",
 			badge: "RESULT", title: name, subtitle: result.ok ? "Public workspace" : "Command failed", detail: result.text,
 			status: result.ok ? "done" : "error", isError: !result.ok, latencyMs: result.ms, accentRole: "tools",
 		})
-		// Give the returning tool_result one visible transit on the same bus as model runs.
-		if (!(await this.transitWait(180, gen))) return cancelled
-		if (remember && result.ok && result.projects) this.portfolio = { projects: result.projects, selected: null }
+		if (result.ok && result.projects) this.portfolio = { projects: result.projects, selected: null }
 		if (result.ok && result.project) this.portfolio = { ...this.portfolio, selected: result.project }
 		return result
 	}
 
-	public async visit(prompt: string, stage: () => CommandStage, notice: (s: string) => void): Promise<VisitResult> {
-		const gen = this.beginRun(prompt)
-		const parts = prompt.split(/(?:[，,;；。]\s*(?:然后|再(?=帮我|带我|去|看|呼叫|叫|给|写|打开|把)|接着)|\s+(?:and then|then)\s+)/i).map(x => x.trim()).filter(Boolean)
-		if (parts.length > 3) {
-			const result = { ok: false, ms: 0, text: /\p{Script=Han}/u.test(prompt) ? "可以把任务分成每次三个动作吗？" : "Give me up to three actions at a time." }
-			this.finishTurn(result, "Context")
-			return result
+	public async visit(input: string, stage: () => CommandStage, notice: (text: string, kind?: "tool" | "notice") => void): Promise<VisitResult> {
+		const pending = this.pendingChoice
+		const precedingEvents = this.events
+		const gen = this.beginRun(input)
+		// Explicit list separators preserve the visitor's order. Each item still needs a model decision.
+		let remaining = input.split(/[;；\n]+/u).map(part => part.trim()).filter(Boolean)
+		let prompt = remaining.shift() ?? input
+		let start = 0
+		let history: readonly string[] = this.contextMessages.slice(-9, -1)
+		let observations: string[] = []
+		let previousObservationCount = 0
+		let executed: Operation[] = []
+		let answers = new Map<string, string>()
+		let visitorChoice: { label: string; option: string } | undefined
+		let result: VisitResult | undefined
+		let reported: VisitResult | undefined
+		const showResult = () => {
+			if (result && result !== reported) notice(result.text)
+			reported = result
 		}
-		let result: VisitResult = { ok: false, ms: 0, text: "Command cancelled." }
-		for (const [index, part] of parts.entries()) {
-			result = await this.visitPart(part, gen, stage, notice)
-			if (gen !== this.runGen) return { ok: false, ms: 0, text: "Command cancelled." }
-			if (!result.ok || result.link || this.awaitingProject || index === parts.length - 1) break
-			notice(result.text)
-			this.contextMessages.push("tool: " + result.text)
+		let iteration = 0
+		if (remaining.length >= 5) {
+			const limit = { ok: false, ms: 0, text: /\p{Script=Han}/u.test(input) ? "每轮最多处理五项。你想先从哪一项开始？" : "Which five items would you like to start with?" }
+			this.finishTurn(limit, "Playground")
+			return limit
 		}
-		this.finishTurn(result, "Playground")
+		try {
+			const skill = readVfsSkill("/workspace/skills/control-room/SKILL.md")
+			this.pushEvent({ id: this.nextId("skill"), iteration, phase: "observe", messageRole: "tool_result", stopReason: null,
+				moduleId: "vfs", fromModule: "vfs", toModule: "context", direction: "in", badge: "SKILL", title: "control-room/SKILL.md",
+				subtitle: skill.bytes + " B", detail: skill.path, status: "done", accentRole: "skill" })
+			if (pending) {
+				const numbered = Number(input.trim())
+				const index = Number.isInteger(numbered) && String(numbered) === input.trim() ? numbered - 1 : null
+				const zh = /\p{Script=Han}/u.test(pending.prompt + input)
+				const fresh = zh ? "开始另外一项请求。" : "Start a different request."
+				let answer = index !== null ? pending.options[index] : undefined
+				const exact = pending.titles.indexOf(input.trim())
+				if (index === null && exact >= 0) answer = pending.options[exact]
+				if (index === null && !answer) {
+					const options = [...pending.options, fresh]
+					const query = { request: input, context: pending.question, zh, completed: [], strict: true }
+					const reply = await this.trackInference(0, "Resolve clarification", gen,
+						() => this.modelClient.chooseSkill(skill.content, query, options), options.length)
+					if (!reply || gen !== this.runGen) return cancelled
+					if (!reply.ok) throw new Error(reply.text || "Local inference failed.")
+					answer = reply.text || fresh
+				}
+				if (answer !== fresh && (!answer || !pending.options.includes(answer))) {
+					this.events = precedingEvents.concat(this.events)
+					this.pendingChoice = pending
+					const reply = { ok: true, ms: 0, text: pending.question, choices: pending.titles }
+					this.finishTurn(reply, "Clarification")
+					return reply
+				}
+				if (answer && answer !== fresh) {
+					if (index !== null || exact >= 0) visitorChoice = { label: pending.label, option: answer }
+					this.events = precedingEvents.concat(this.events)
+					prompt = pending.prompt
+					remaining = pending.remaining
+					start = pending.start
+					history = pending.history
+					executed = pending.executed
+					observations = pending.observations
+					previousObservationCount = observations.length
+					answers = pending.answers
+					result = pending.lastResult
+					reported = result
+					answers.set(pending.label, answer)
+				}
+			}
+			const zh = /\p{Script=Han}/u.test(prompt)
+			const ranked = new Map<string, readonly string[]>()
+			const infer = async (label: string, guide: string, query: SkillQuery, choices: readonly string[]) => {
+				if (gen !== this.runGen || !(await this.gateStep(label, gen))) return null
+				const confirmed = answers.get(label)
+				if (confirmed && choices.includes(confirmed)) return confirmed
+				const reply = await this.trackInference(iteration, label, gen, () => this.modelClient.chooseSkill(guide, query, choices), choices.length)
+				if (!reply) return null
+				if (!reply.ok) throw new Error(reply.text || "Local inference failed.")
+				// The visitor can elect to skip a step. A model guess alone must not drop it.
+				if (label === "Check requested action" && reply.text && reply.text !== query.authorize) {
+					ranked.set(label, [reply.text])
+					return null
+				}
+				if (choices.includes(reply.text)) answers.set(label, reply.text)
+				if (reply.alternatives?.length) ranked.set(label, reply.alternatives)
+				return reply.text
+			}
+			while (executed.length < 5) {
+				iteration = executed.length + 1
+				const previous = executed.slice(start)
+				const call = await nextPlaygroundAction(prompt, {
+					history: history.concat(observations.slice(0, start)), observations: observations.slice(start), executed: previous,
+					portfolio: this.portfolio, scene: describeScene(stage().getSceneSnapshot()), skillGuide: skill.content, visitorChoice,
+				}, infer)
+				if (gen !== this.runGen) return cancelled
+				const key = JSON.stringify(call)
+				const repeat = previous.some(prior => JSON.stringify(prior) === key)
+				const kept = call.kind === "clarify" && call.kept
+				if ((call.kind === "finish" && previous.length) || repeat || kept) {
+					if (kept) result = { ok: true, ms: 0, text: call.text ?? "Kept current settings." }
+					const next = remaining.shift()
+					if (!next || !result?.ok) break
+					showResult()
+					result = undefined
+					prompt = next
+					start = executed.length
+					answers.clear()
+					visitorChoice = undefined
+					ranked.clear()
+					continue
+				}
+				if (call.kind === "clarify" || call.kind === "finish") {
+					const lastResult = result
+					showResult()
+					result = { ok: true, ms: 0, text: (call.kind === "clarify" && call.text) || (zh ? "你想操作哪个设备、去哪个位置，或了解哪个项目？" : "Which station, view, or project would you like me to work with?") }
+					if (call.kind === "clarify" && call.choice) {
+						const { label, options, titles } = call.choice
+						const shortlist = ranked.get(label)?.filter(option => options.includes(option))
+						const suggestions = shortlist?.length && !call.choice.preserveOrder ? [...new Set([...shortlist, ...options])] : options
+						const display = suggestions.map(option => titles?.[options.indexOf(option)] ?? option)
+						result.choices = display
+						this.pendingChoice = { label, options: suggestions, titles: display, question: result.text, prompt, remaining, start,
+							history, observations, executed, answers, lastResult }
+					}
+					break
+				}
+				showResult()
+				const name = call.kind === "scene" ? "scene." + call.action.type : call.kind === "read" ? "portfolio." + call.request.command : call.kind
+				if (!(await this.gateStep(name, gen))) return cancelled
+				notice("↳ " + name, "tool")
+				if (call.kind === "read") {
+					const request = { ...call.request, language: zh ? "zh" as const : undefined }
+					result = { ...await this.portfolioTool(request, gen, iteration), request }
+				} else {
+					result = await this.playgroundTool(call, stage(), prompt, gen, iteration)
+				}
+				if (gen !== this.runGen) return cancelled
+				executed.push(call)
+				observations.push(key + (result.ok ? " OK: " : " ERROR: ") + result.text)
+				answers = new Map()
+				visitorChoice = undefined
+				ranked.clear()
+				if (!result.ok) break
+				if (result.link) {
+					if (remaining.length) result.text += zh ? "\n请在此链接操作后继续下一项。" : "\nContinue with the next request after this handoff."
+					break
+				}
+			}
+			if (executed.length === 5 && !result?.link && result) {
+				result = { ...result, text: result.text + (zh ? "\n已达到本轮工具调用上限。可以继续发下一条指令。" : "\nTool-call limit reached for this turn.") }
+			}
+		} catch (err) {
+			if (gen !== this.runGen) return cancelled
+			showResult()
+			result = { ok: false, ms: 0, text: err instanceof Error ? err.message : "The local planner could not complete this turn." }
+		}
+		if (gen !== this.runGen) return cancelled
+		result ??= { ok: false, ms: 0, text: /\p{Script=Han}/u.test(prompt) ? "本轮没有执行工具。" : "No tool ran this turn." }
+		if (observations.length > previousObservationCount) this.contextMessages.push("tools: " + observations.slice(previousObservationCount).join("\n").slice(-2400))
+		this.finishTurn(result, "Playground", iteration)
 		return result
 	}
 
-	private async visitPart(prompt: string, gen: number, stage: () => CommandStage, notice: (s: string) => void): Promise<VisitResult> {
-		const language = /\p{Script=Han}/u.test(prompt) ? "zh" : undefined
-		const stopped = { ok: false, ms: 0, text: "Command cancelled." }
-		if (/(?:不要|请勿|不用|不想|别帮|别打开|别叫|别切|先不)|\b(?:do not|don.t|never)\b/i.test(prompt)) {
-			this.awaitingProject = null
-			return { ok: true, ms: 0, text: language ? "好的，这一步跳过。" : "Skipping that action." }
+	private async playgroundTool(call: Exclude<Operation, {kind: "read"}>, stage: CommandStage, prompt: string, gen: number, iteration: number): Promise<PortfolioResult> {
+		if (call.kind === "scene") {
+			const start = performance.now()
+			return this.traceTool("scene", "scene." + call.action.type, JSON.stringify(call.action), iteration, gen, async () => {
+				const { ok, text } = stage.executeScene(call.action)
+				return { ok, text, ms: performance.now() - start }
+			})
 		}
-		const resolved = this.previewPortfolioMessage(prompt)
-		if (resolved && "reply" in resolved) {
-			this.awaitingProject = resolved.pending ?? null
-			const result = { ok: true, text: resolved.reply, ms: 0 }
-			return result
+		if (call.kind === "radio") {
+			const reply = await this.runReasonStep(iteration, "Bridge radio", "",
+				"One short line of fictional duty officer dialogue.\n" + describeScene(stage.getSceneSnapshot()) +
+				"\nVisitor: " + prompt.slice(0, 700) + "\nDuty officer: All stations,", 40, gen, undefined, true)
+			if (!reply) return cancelled
+			return { ...reply, text: reply.ok ? "Bridge radio · All stations, " + reply.text.split("\n")[0].trim() : reply.text }
 		}
-		this.awaitingProject = null
-		const choices = playgroundChoices(prompt, language, resolved?.request)
-
-		const menu = choices.map(c => c.key + " = " + c.description).join("\n")
-		const routingInput = "Available tools:\n" + menu + "\n\nVisitor: " + prompt.slice(0, 1000) + "\nTool:"
-		if (!this.modelClient.isReady()) notice(language ? "正在加载本机 SmolLM2，首次使用会下载模型…" : "Loading SmolLM2 on this device…")
-		const decision = await this.runReasonStep(1, "Choose a tool", toolInstruction, routingInput, 1, gen, Object.fromEntries(choices.map(c => [c.key, c.prior ?? 0])))
-		if (!decision || gen !== this.runGen) return stopped
-		const choice = choices.find(c => c.key === decision.text.trim().toLowerCase())
-		let request: PortfolioRequest | undefined
-		let result: PortfolioResult
-		if (!decision.ok || !choice) {
-			const message = language ? "本机模型未能选择工具。" : "The local model could not select a tool."
-			if (resolved && "request" in resolved) {
-				notice(message + (language ? " 用基础模式执行已识别的请求。" : " Using basic mode for this request."))
-				request = resolved.request
-				result = await this.portfolioTool(request, gen)
-			} else result = { ok: false, ms: decision.ms, text: message + " " + (decision.ok ? "" : decision.text) }
-		} else {
-			const action = choice.action
-			notice(MODEL_NAME + " → " + choice.key + " · " + decision.ms + " ms")
-			if (action.kind === "read") {
-				request = action.request
-				result = await this.portfolioTool(request, gen)
-			} else if (action.kind === "brief") {
-				const facts = await this.portfolioTool({ command: "projects", language }, gen, false)
-				if (gen !== this.runGen) return stopped
-				const projects = facts.projects ?? []
-				if (!facts.ok || !projects.length) result = facts
-				else {
-					const descriptions = facts.text.toLowerCase().split(/\n\s*\n/)
-					const words = queryWords(prompt, language).filter(w => !/^(project|projects|兴趣|感兴趣|作品|项目|推荐|开发|interested|developer)$/.test(w))
-					const options = Object.fromEntries(projects.map((_, i) => {
-						const matches = words.filter(w => descriptions[i]?.includes(w) && !descriptions.every(d => d.includes(w)))
-						return [String(i + 1), Math.min(25, matches.reduce((sum, w) => sum + 7 + w.length * 3, 0))]
-					}))
-					const selection = await this.runReasonStep(2, "Match a project", "Choose the numbered project most relevant to the visitor. Return its number.",
-						facts.text + "\nVisitor: " + prompt.slice(0, 1000) + "\nBest project number:", 1, gen, options)
-					if (!selection || gen !== this.runGen) return stopped
-					const project = projects[Number(selection.text) - 1]
-					if (selection.ok && project) {
-						request = { command: "project", target: project.id, language }
-						result = await this.portfolioTool(request, gen)
-					} else result = { ok: false, ms: selection.ms, text: language ? "这次没选出项目，可以换一种描述。" : "Could you describe your interests another way?" }
-				}
-			} else if (action.kind === "radio") {
-				const reply = await this.runReasonStep(2, "Bridge radio", "",
-					"Starship bridge radio transcript. Write one line of crew dialogue.\nStation status: " + (this.lastSceneAction || "on watch") +
-					"\nVisitor's topic: " + prompt.slice(0, 300) + "\nDuty officer: All stations,", 40, gen, undefined, true)
-				if (!reply || gen !== this.runGen) return stopped
-				const line = reply.text.split(/\n/)[0].trim()
-				result = { ok: reply.ok, text: reply.ok ? (language ? "舰桥英语广播 · " : "Bridge radio · ") + "All stations, " + line : reply.text, ms: reply.ms }
-			} else if (action.kind === "help") {
-				result = { ok: true, ms: 0, text: language ? "想去舰桥看值班员、挑一个项目，还是让我写一段值班广播？" : "Visit the bridge, explore a project, or ask for a radio announcement?" }
-			} else {
-				const ok = action.kind === "view" ? stage().showView(action.id) : stage().callLift()
-				const text = !ok ? (language ? "当前视图不支持这个动作。" : "This view is unavailable.")
-					: action.kind === "view" ? (language ? "镜头已切换 · " : "Camera · ") + action.id : (language ? "已呼叫舰桥电梯。" : "Bridge lift called.")
-				if (ok) this.lastSceneAction = action.kind === "view" ? "Camera on " + action.id : "Bridge elevator called"
-				result = { ok, ms: 0, text }
-				this.pushEvent({ id: this.nextId("scene"), iteration: 1, phase: "observe", messageRole: "tool_result", stopReason: null,
-					moduleId: "context", fromModule: "soc-core", toModule: "context", direction: "in", badge: "SCENE",
-					title: "scene." + choice.key, subtitle: "Control room", detail: text, status: ok ? "done" : "error", accentRole: "local" })
+		const runInSandbox = (name: string, program: string, input?: unknown) => this.traceTool("sandbox", name, name, iteration, gen, async () => {
+			const reply = await execInIframeSandbox(program, 2400, input)
+			return { ok: reply.ok && reply.parentBlocked && reply.origin === "null", text: reply.result, ms: reply.ms }
+		})
+		if (call.kind === "repair") {
+			const readField = (field: string) => runInSandbox("profile.readField", 'const p = JSON.parse(VFS["/workspace/profile.json"]); return p[input].length;', field)
+			const first = await readField("skills")
+			if (gen !== this.runGen || first.ok) return first
+			const fields = await runInSandbox("profile.fields", 'return Object.keys(JSON.parse(VFS["/workspace/profile.json"]));')
+			if (gen !== this.runGen || !fields.ok) return fields
+			const keys: string[] = JSON.parse(fields.text)
+			const choice = await this.runReasonStep(iteration, "Select public profile field", "Return the field name for technical specialties.", fields.text, 1, gen, keys)
+			if (!choice || gen !== this.runGen) return cancelled
+			const field = choice.text.trim()
+			if (!choice.ok || !keys.includes(field)) return { ok: false, ms: choice.ms, text: "Could not select a valid profile field." }
+			const verified = await readField(field)
+			return { ...verified, text: verified.ok ? "Profile sample · skills failed. Verified " + field + ".length = " + verified.text : verified.text }
+		}
+		if (call.kind === "calculate") {
+			const valid = (s: string) => s.length <= 120 && /^[\s\d.()+*/%\-]+$/.test(s) && /\d/.test(s) && !/\/\*|\/\//.test(s)
+			let expression = prompt.trim()
+			if (!valid(expression)) {
+				const response = await this.runReasonStep(iteration, "Read arithmetic expression", "Return only the numeric expression, using numbers, arithmetic operators and parentheses.", prompt, 38, gen)
+				if (!response || gen !== this.runGen) return cancelled
+				if (!response.ok) return response
+				expression = response.text.trim()
 			}
+			if (!valid(expression)) return { ok: false, text: "Give me a numeric expression, for example (18 + 6) * 3.", ms: 0 }
+			const value = await runInSandbox("sandbox.calculate",
+				"const value = (" + expression + "); if (!Number.isFinite(value)) throw new Error('The result is not finite.'); return value;")
+			return { ...value, text: value.ok ? expression + " = " + value.text : value.text }
 		}
-		if (gen !== this.runGen) return stopped
-		return { ...result, request }
+		return { ok: false, text: "Unknown tool.", ms: 0 }
+	}
+
+	private async traceTool(moduleId: ModuleSlotId, title: string, detail: string, iteration: number, gen: number, execute: () => Promise<PortfolioResult>): Promise<PortfolioResult> {
+		const id = this.nextId("tool")
+		this.pushEvent({ id, iteration, phase: "act", messageRole: "assistant", stopReason: "tool_use",
+			moduleId, fromModule: "soc-core", toModule: moduleId, direction: "out", badge: "TOOL", title,
+			subtitle: moduleId, detail, status: "running", accentRole: "tools" })
+		let result: PortfolioResult
+		try { result = await execute() }
+		catch (error) { result = { ok: false, ms: 0, text: error instanceof Error ? error.message : "Tool failed." } }
+		if (gen !== this.runGen) return cancelled
+		const status = result.ok ? "done" : "error"
+		this.patchEvent(id, { status, isError: !result.ok, latencyMs: result.ms })
+		this.pushEvent({ id: this.nextId("result"), iteration, phase: "observe", messageRole: "tool_result", stopReason: null,
+			moduleId, fromModule: moduleId, toModule: "context", direction: "in", badge: "RESULT", title,
+			subtitle: moduleId, detail: result.text, status, isError: !result.ok, latencyMs: result.ms, accentRole: "tools" })
+		return result
 	}
 
 	public replay(): void {
@@ -422,9 +557,14 @@ export class AgentSimulator {
 		userPrompt: string,
 		maxTokens: number,
 		gen: number,
-		choices?: Record<string, number>,
+		choices?: readonly string[],
 		completion = false,
-	): Promise<{ ok: boolean; text: string; ms: number; backend: "webgpu" | "wasm" } | null> {
+	) {
+		return this.trackInference(iteration, label, gen, () => this.modelClient.generateNote(sysPrompt, userPrompt, maxTokens, choices, completion))
+	}
+
+	private async trackInference(iteration: number, label: string, gen: number,
+		execute: () => ReturnType<LocalModelClient["generateNote"]>, optionCount?: number) {
 		const id = this.nextId("reason")
 		this.pushEvent({
 			id,
@@ -444,18 +584,16 @@ export class AgentSimulator {
 			accentRole: "core",
 		})
 
-		const res = await this.modelClient.generateNote(sysPrompt, userPrompt, maxTokens, choices, completion)
+		const res = await execute()
 		if (gen !== this.runGen) return null
 
 		this.patchEvent(id, {
 			status: res.ok ? "done" : "error",
 			subtitle: `${res.backend.toUpperCase()} · ${res.ms}ms`,
-			detail: res.ok && !isModelDrift(res.text)
-				? res.text
-				: res.ok
-					? `${label} · dispatching next tool_use via MAGI harness.\n(${MODEL_NAME} returned an off-topic response.)`
-					: res.text || "Inference error.",
+			detail: res.ok ? (optionCount ? res.text || "No confident selection." : "Generation complete.") : res.text || "Inference error.",
 			latencyMs: res.ms,
+			generatedTokens: res.generatedTokens,
+			evaluatedOptions: res.evaluatedOptions,
 			isError: !res.ok,
 		})
 		return res
@@ -488,578 +626,13 @@ export class AgentSimulator {
 		})
 	}
 
-	private async executeRealLoop(prompt: string, gen: number): Promise<void> {
-		const lower = prompt.toLowerCase()
-		const jsExpr = isJsExpression(prompt)
-		const wantsSelfHeal = !jsExpr && /fix|buggy|heal|repair|debug|纠错|修复/.test(lower)
-		const wantsProfileAudit =
-			!jsExpr &&
-			!wantsSelfHeal &&
-			/profile|siyn|cv|resume|bio|马思引|履历|audit|sandbox|iframe|worker|sha|hash|csp|沙箱/.test(lower)
-
-		if (!(await this.transitWait(480, gen))) return
-
-		if (wantsSelfHeal) {
-			// ── LOOP 1: stop_reason = tool_use → Iframe Sandbox hits REAL TypeError → returns to Context ──
-			if (!(await this.gateStep("Loop 1 · Reason (read Context)", gen))) return
-			const r1 = await this.runReasonStep(
-				1,
-				"Plan initial check",
-				"State in one short technical phrase the first sandbox script check to run.",
-				`Task: ${prompt}. Try reading p.skills.length from /workspace/profile.json.`,
-				28,
-				gen,
-			)
-			if (!r1) return
-
-			if (!(await this.gateStep("tool_use ↻ · SoC → Iframe Sandbox", gen))) return
-			const buggyCode =
-				"const p = JSON.parse(VFS['/workspace/profile.json']);\nconsole.log('reading p.skills.length…');\nreturn p.skills.length;"
-			const a1Id = this.nextId("act")
-			this.pushEvent({
-				id: a1Id,
-				iteration: 1,
-				phase: "act",
-				messageRole: "assistant",
-				stopReason: "tool_use",
-				moduleId: "sandbox",
-				fromModule: "soc-core",
-				toModule: "sandbox",
-				direction: "out",
-				badge: "tool_use ↻",
-				title: "exec_iframe(buggy)",
-				subtitle: "Running…",
-				detail: buggyCode,
-				status: "running",
-				accentRole: "local",
-			})
-			const [sb1, t1] = await Promise.all([execInIframeSandbox(buggyCode), this.transitWait(560, gen)])
-			if (!t1 || gen !== this.runGen) return
-			this.patchEvent(a1Id, {
-				status: sb1.ok ? "done" : "error",
-				subtitle: sb1.ok ? `${sb1.ms.toFixed(0)}ms` : `${sb1.ms.toFixed(0)}ms · err`,
-				detail: `${buggyCode}\n—\norigin=${sb1.origin} · parentDOM=${sb1.parentBlocked ? "blocked" : "exposed"}`,
-				latencyMs: sb1.ms,
-				isError: !sb1.ok,
-			})
-
-			if (!(await this.gateStep("tool_err → ctx · Return exception", gen))) return
-			const errMsg = sb1.result || "TypeError: Cannot read properties of undefined (reading 'length')"
-			this.contextMessages.push(`tool_result(error): ${errMsg}`)
-			this.pushEvent({
-				id: this.nextId("obs"),
-				iteration: 1,
-				phase: "observe",
-				messageRole: "tool_result",
-				stopReason: "tool_use",
-				moduleId: "sandbox",
-				fromModule: "sandbox",
-				toModule: "context",
-				direction: "in",
-				badge: "tool_err → ctx",
-				title: errMsg.slice(0, 28),
-				subtitle: `origin=${sb1.origin}`,
-				detail: `${errMsg}\n${sb1.stdout ? `${sb1.stdout}\n` : ""}Appended as tool_result to Thread Context for next while() pass.`,
-				status: "error",
-				accentRole: "local",
-				isError: true,
-				latencyMs: sb1.ms,
-			})
-			if (!(await this.transitWait(600, gen))) return
-
-			// ── LOOP 2: Re-read Context → tool_use VFS schema inspection → tool_result returns to Context ──
-			if (!(await this.gateStep("Loop 2 · Reason (diagnose error)", gen))) return
-			const r2 = await this.runReasonStep(
-				2,
-				"Diagnose TypeError",
-				"State in one short technical phrase how to inspect /workspace/profile.json keys after the error.",
-				`Observation in Context: ${errMsg}. Inspect VFS schema next.`,
-				28,
-				gen,
-			)
-			if (!r2) return
-
-			if (!(await this.gateStep("tool_use ↻ · SoC → Workspace VFS", gen))) return
-			const a2Id = this.nextId("act")
-			this.pushEvent({
-				id: a2Id,
-				iteration: 2,
-				phase: "act",
-				messageRole: "assistant",
-				stopReason: "tool_use",
-				moduleId: "vfs",
-				fromModule: "soc-core",
-				toModule: "vfs",
-				direction: "out",
-				badge: "tool_use ↻",
-				title: "read_vfs(profile.json)",
-				subtitle: "Reading…",
-				detail: "Reading /workspace/profile.json from in-memory VFS to inspect real schema keys…",
-				status: "running",
-				accentRole: "skill",
-			})
-			if (!(await this.transitWait(540, gen))) return
-			const profileRaw = VFS_FILES["/workspace/profile.json"] ?? "{}"
-			const parsedProfile = JSON.parse(profileRaw) as Record<string, unknown>
-			const keys = Object.keys(parsedProfile)
-			const byteLen = new TextEncoder().encode(profileRaw).byteLength
-			this.patchEvent(a2Id, {
-				status: "done",
-				subtitle: `${byteLen} B`,
-				detail: `/workspace/profile.json · ${byteLen} bytes`,
-			})
-
-			if (!(await this.gateStep("tool_result → ctx · Schema keys", gen))) return
-			this.contextMessages.push(`tool_result(vfs): keys=${keys.join(", ")}`)
-			this.pushEvent({
-				id: this.nextId("obs"),
-				iteration: 2,
-				phase: "observe",
-				messageRole: "tool_result",
-				stopReason: "tool_use",
-				moduleId: "vfs",
-				fromModule: "vfs",
-				toModule: "context",
-				direction: "in",
-				badge: "tool_result → ctx",
-				title: `${keys.length} schema keys`,
-				subtitle: "found focus[]",
-				detail: `Keys: ${keys.join(", ")}\nNo "skills" field exists; verified field is "focus".\nInjected back into Thread Context.`,
-				status: "done",
-				accentRole: "skill",
-			})
-			if (!(await this.transitWait(580, gen))) return
-
-			// ── LOOP 3: Patch script & verify in Sandbox (×2!) → return to Context ──
-			if (!(await this.gateStep("Loop 3 · Reason (patch code)", gen))) return
-			const r3 = await this.runReasonStep(
-				3,
-				"Patch p.skills → p.focus",
-				"State in one short phrase: replace missing p.skills with p.focus and re-run in sandbox.",
-				`Schema keys in Context: ${keys.join(", ")}.`,
-				28,
-				gen,
-			)
-			if (!r3) return
-
-			if (!(await this.gateStep("tool_use ↻ · SoC → Iframe Sandbox", gen))) return
-			const patchedCode =
-				"const p = JSON.parse(VFS['/workspace/profile.json']);\nconsole.log('keys ok:', Object.keys(p).join(', '));\nconsole.log('focus:', p.focus.join(' | '));\nreturn p.name + ' · ' + p.focus.length + ' focus areas';"
-			const a3Id = this.nextId("act")
-			this.pushEvent({
-				id: a3Id,
-				iteration: 3,
-				phase: "act",
-				messageRole: "assistant",
-				stopReason: "tool_use",
-				moduleId: "sandbox",
-				fromModule: "soc-core",
-				toModule: "sandbox",
-				direction: "out",
-				badge: "tool_use ↻",
-				title: "exec_iframe(patched)",
-				subtitle: "Re-running…",
-				detail: patchedCode,
-				status: "running",
-				accentRole: "local",
-			})
-			const [sb2, t2] = await Promise.all([execInIframeSandbox(patchedCode), this.transitWait(560, gen)])
-			if (!t2 || gen !== this.runGen) return
-			this.patchEvent(a3Id, {
-				status: sb2.ok ? "done" : "error",
-				subtitle: `${sb2.ms.toFixed(0)}ms · pass`,
-				detail: `${patchedCode}\n—\norigin=${sb2.origin} · parentDOM=${sb2.parentBlocked ? "blocked" : "exposed"}`,
-				latencyMs: sb2.ms,
-				isError: !sb2.ok,
-			})
-
-			if (!(await this.gateStep("tool_result → ctx · Verified pass", gen))) return
-			const passOut = sb2.result || sb2.stdout || "ok"
-			this.contextMessages.push(`tool_result(pass): ${passOut}`)
-			this.pushEvent({
-				id: this.nextId("obs"),
-				iteration: 3,
-				phase: "observe",
-				messageRole: "tool_result",
-				stopReason: "tool_use",
-				moduleId: "sandbox",
-				fromModule: "sandbox",
-				toModule: "context",
-				direction: "in",
-				badge: "tool_result → ctx",
-				title: "Verified pass",
-				subtitle: `origin=${sb2.origin}`,
-				detail: `${sb2.stdout}\n→ ${passOut}\norigin=${sb2.origin} · parentDOM=${sb2.parentBlocked ? "blocked" : "exposed"}`,
-				status: sb2.ok ? "done" : "error",
-				accentRole: "local",
-				isError: !sb2.ok,
-				latencyMs: sb2.ms,
-			})
-			if (!(await this.transitWait(580, gen))) return
-
-			// ── end_turn ✓: SoC appends final assistant message to Thread Context (NO fake Output chip!) ──
-			if (!(await this.gateStep("end_turn ✓ · Append to Context", gen))) return
-			await this.runEndTurn(
-				3,
-				`Recovered from "${errMsg}" by inspecting /workspace/profile.json keys (${keys.join(", ")}) and switching to p.focus. Result: ${passOut}.`,
-				`Self-healed in 3 loops:\n1) Caught real ${errMsg}\n2) Inspected VFS schema (${keys.join(", ")})\n3) Patched to p.focus → ${passOut}`,
-				gen,
-			)
-		} else if (wantsProfileAudit) {
-			const wantsAudit = /audit|sandbox|iframe|worker|sha|hash|csp|沙箱/.test(lower)
-			const skillPath = wantsAudit
-				? "/workspace/skills/sandbox-audit/SKILL.md"
-				: "/workspace/skills/profile-inspect/SKILL.md"
-			const skillShort = skillPath.split("/").slice(-2).join("/")
-
-			// ── LOOP 1: Load SKILL.md from VFS → inject into Thread Context ──
-			if (!(await this.gateStep("Loop 1 · Reason (select skill)", gen))) return
-			const r1 = await this.runReasonStep(
-				1,
-				"Select VFS skill",
-				"State in 1 ultra-short phrase which skill file to read first.",
-				prompt,
-				26,
-				gen,
-			)
-			if (!r1) return
-
-			if (!(await this.gateStep(`tool_use ↻ · SoC → VFS (${skillShort})`, gen))) return
-			const a1Id = this.nextId("act")
-			this.pushEvent({
-				id: a1Id,
-				iteration: 1,
-				phase: "act",
-				messageRole: "assistant",
-				stopReason: "tool_use",
-				moduleId: "vfs",
-				fromModule: "soc-core",
-				toModule: "vfs",
-				direction: "out",
-				badge: "tool_use ↻",
-				title: skillShort,
-				subtitle: "Reading…",
-				detail: `Reading ${skillPath} from in-memory VFS…`,
-				status: "running",
-				accentRole: "skill",
-			})
-			if (!(await this.transitWait(520, gen))) return
-			const skillMeta = readVfsSkill(skillPath)
-			this.patchEvent(a1Id, { status: "done", subtitle: `${skillMeta.bytes} B` })
-
-			if (!(await this.gateStep("tool_result → ctx · Skill injected", gen))) return
-			this.contextMessages.push(`tool_result(skill): ${skillShort}`)
-			this.pushEvent({
-				id: this.nextId("obs"),
-				iteration: 1,
-				phase: "observe",
-				messageRole: "tool_result",
-				stopReason: "tool_use",
-				moduleId: "vfs",
-				fromModule: "vfs",
-				toModule: "context",
-				direction: "in",
-				badge: "tool_result → ctx",
-				title: `${skillMeta.lines} lines injected`,
-				subtitle: `${skillMeta.bytes} B`,
-				detail: `${skillMeta.path}\n${skillMeta.content}`,
-				status: "done",
-				accentRole: "skill",
-			})
-			if (!(await this.transitWait(560, gen))) return
-
-			// ── LOOP 2: Execute profile-digest.js inside opaque iframe → return to Context ──
-			if (!(await this.gateStep("Loop 2 · Reason (run enclave)", gen))) return
-			const r2 = await this.runReasonStep(
-				2,
-				"Dispatch iframe probe",
-				"State in 1 ultra-short phrase: execute profile-digest.js inside opaque iframe sandbox.",
-				skillMeta.content,
-				26,
-				gen,
-			)
-			if (!r2) return
-
-			if (!(await this.gateStep("tool_use ↻ · SoC → Iframe Sandbox", gen))) return
-			const a2Id = this.nextId("act")
-			const code = VFS_FILES["/workspace/src/profile-digest.js"]
-			this.pushEvent({
-				id: a2Id,
-				iteration: 2,
-				phase: "act",
-				messageRole: "assistant",
-				stopReason: "tool_use",
-				moduleId: "sandbox",
-				fromModule: "soc-core",
-				toModule: "sandbox",
-				direction: "out",
-				badge: "tool_use ↻",
-				title: "profile-digest.js",
-				subtitle: "Executing…",
-				detail: code,
-				status: "running",
-				accentRole: "local",
-			})
-			const [sbRes, t2] = await Promise.all([execInIframeSandbox(code), this.transitWait(540, gen)])
-			if (!t2 || gen !== this.runGen) return
-			this.patchEvent(a2Id, {
-				status: sbRes.ok ? "done" : "error",
-				subtitle: `${sbRes.ms.toFixed(0)}ms`,
-				latencyMs: sbRes.ms,
-				isError: !sbRes.ok,
-			})
-
-			if (!(await this.gateStep("tool_result → ctx · Sandbox digest", gen))) return
-			const sbText = sbRes.result || sbRes.stdout
-			this.contextMessages.push(`tool_result(sandbox): ${sbText}`)
-			this.pushEvent({
-				id: this.nextId("obs"),
-				iteration: 2,
-				phase: "observe",
-				messageRole: "tool_result",
-				stopReason: "tool_use",
-				moduleId: "sandbox",
-				fromModule: "sandbox",
-				toModule: "context",
-				direction: "in",
-				badge: sbRes.ok ? "tool_result → ctx" : "tool_err → ctx",
-				title: sbRes.ok ? "Profile digest ok" : "Sandbox error",
-				subtitle: `origin=${sbRes.origin}`,
-				detail: `origin=${sbRes.origin} · parentDOM=${sbRes.parentBlocked ? "blocked" : "exposed"} · ${sbRes.ms.toFixed(1)} ms\n${sbRes.stdout}\n→ ${sbRes.result}`,
-				status: sbRes.ok ? "done" : "error",
-				accentRole: "local",
-				isError: !sbRes.ok,
-				latencyMs: sbRes.ms,
-			})
-			if (!(await this.transitWait(580, gen))) return
-
-			// ── LOOP 3: Ephemeral Worker SHA-256 verification → return to Context ──
-			if (!(await this.gateStep("Loop 3 · Reason (verify hash)", gen))) return
-			const r3 = await this.runReasonStep(
-				3,
-				"Dispatch Worker SHA-256",
-				"State in 1 ultra-short phrase: compute SHA-256 digest in ephemeral Web Worker.",
-				sbText,
-				26,
-				gen,
-			)
-			if (!r3) return
-
-			if (!(await this.gateStep("tool_use ↻ · SoC → Worker VM", gen))) return
-			const a3Id = this.nextId("act")
-			const jobName = wantsAudit ? "vfs-audit" : "profile-verify"
-			this.pushEvent({
-				id: a3Id,
-				iteration: 3,
-				phase: "act",
-				messageRole: "assistant",
-				stopReason: "tool_use",
-				moduleId: "worker",
-				fromModule: "soc-core",
-				toModule: "worker",
-				direction: "out",
-				badge: "tool_use ↻",
-				title: jobName,
-				subtitle: "Hashing…",
-				detail: "Booting ephemeral Blob Web Worker for WebCrypto SHA-256…",
-				status: "running",
-				accentRole: "cloud",
-			})
-			const payload = JSON.stringify({ prompt, profile: VFS_FILES["/workspace/profile.json"], iframe: sbText })
-			const [wRes, t3] = await Promise.all([execInEphemeralWorker(jobName, payload), this.transitWait(540, gen)])
-			if (!t3 || gen !== this.runGen) return
-			const shortHash = wRes.sha256.slice(0, 16)
-			this.patchEvent(a3Id, {
-				status: wRes.ok ? "done" : "error",
-				subtitle: `${wRes.ms.toFixed(0)}ms`,
-				latencyMs: wRes.ms,
-				isError: !wRes.ok,
-			})
-
-			if (!(await this.gateStep("tool_result → ctx · SHA-256", gen))) return
-			this.contextMessages.push(`tool_result(worker): sha256=${shortHash}`)
-			this.pushEvent({
-				id: this.nextId("obs"),
-				iteration: 3,
-				phase: "observe",
-				messageRole: "tool_result",
-				stopReason: "tool_use",
-				moduleId: "worker",
-				fromModule: "worker",
-				toModule: "context",
-				direction: "in",
-				badge: wRes.ok ? "tool_result → ctx" : "tool_err → ctx",
-				title: `sha256 ${shortHash.slice(0, 8)}…`,
-				subtitle: `${wRes.ms.toFixed(0)}ms`,
-				detail: `${wRes.stdout}\n${wRes.ms.toFixed(1)} ms · ${wRes.iterations.toLocaleString()} ops`,
-				status: wRes.ok ? "done" : "error",
-				accentRole: "cloud",
-				isError: !wRes.ok,
-				latencyMs: wRes.ms,
-			})
-			if (!(await this.transitWait(580, gen))) return
-
-			if (!(await this.gateStep("end_turn ✓ · Append to Context", gen))) return
-			await this.runEndTurn(
-				3,
-				`Task: ${prompt}. Sandbox: ${sbText} (origin=${sbRes.origin}). Worker SHA-256: ${shortHash}.`,
-				`Verified · ${sbText} · sha256=${shortHash}…`,
-				gen,
-			)
-		} else if (jsExpr) {
-			// ── LOOP 1: Load js-probe skill → inject into Context ──
-			if (!(await this.gateStep("Loop 1 · Reason (plan eval)", gen))) return
-			const r1 = await this.runReasonStep(
-				1,
-				"Plan JS sandbox eval",
-				"State in 1 ultra-short phrase: evaluate expression inside opaque iframe sandbox.",
-				jsExpr,
-				24,
-				gen,
-			)
-			if (!r1) return
-
-			if (!(await this.gateStep("tool_use ↻ · SoC → VFS (js-probe)", gen))) return
-			const skillMeta = readVfsSkill("/workspace/skills/js-probe/SKILL.md")
-			this.pushEvent({
-				id: this.nextId("act"),
-				iteration: 1,
-				phase: "act",
-				messageRole: "assistant",
-				stopReason: "tool_use",
-				moduleId: "vfs",
-				fromModule: "soc-core",
-				toModule: "vfs",
-				direction: "out",
-				badge: "tool_use ↻",
-				title: "js-probe/SKILL.md",
-				subtitle: `${skillMeta.bytes} B`,
-				detail: skillMeta.path,
-				status: "done",
-				accentRole: "skill",
-			})
-			if (!(await this.transitWait(500, gen))) return
-
-			if (!(await this.gateStep("tool_result → ctx · CSP policy", gen))) return
-			this.pushEvent({
-				id: this.nextId("obs"),
-				iteration: 1,
-				phase: "observe",
-				messageRole: "tool_result",
-				stopReason: "tool_use",
-				moduleId: "vfs",
-				fromModule: "vfs",
-				toModule: "context",
-				direction: "in",
-				badge: "tool_result → ctx",
-				title: "CSP policy loaded",
-				subtitle: "no unsafe-eval",
-				detail: skillMeta.content,
-				status: "done",
-				accentRole: "skill",
-			})
-			if (!(await this.transitWait(540, gen))) return
-
-			// ── LOOP 2: Evaluate JS in opaque iframe → return result/error to Context ──
-			if (!(await this.gateStep("Loop 2 · Reason (dispatch eval)", gen))) return
-			const r2 = await this.runReasonStep(
-				2,
-				"Dispatch expression",
-				"State in 1 ultra-short phrase: run expression in isolated iframe and inspect output.",
-				jsExpr,
-				24,
-				gen,
-			)
-			if (!r2) return
-
-			if (!(await this.gateStep(`tool_use ↻ · SoC → Sandbox (${jsExpr.slice(0, 14)})`, gen))) return
-			const code = `const val = (${jsExpr});\nconsole.log("expr:", ${JSON.stringify(jsExpr)});\nconsole.log("result:", val);\nreturn val;`
-			const a2Id = this.nextId("act")
-			this.pushEvent({
-				id: a2Id,
-				iteration: 2,
-				phase: "act",
-				messageRole: "assistant",
-				stopReason: "tool_use",
-				moduleId: "sandbox",
-				fromModule: "soc-core",
-				toModule: "sandbox",
-				direction: "out",
-				badge: "tool_use ↻",
-				title: jsExpr.length > 20 ? `${jsExpr.slice(0, 20)}…` : jsExpr,
-				subtitle: "Evaluating…",
-				detail: code,
-				status: "running",
-				accentRole: "local",
-			})
-			const [sbRes, t2] = await Promise.all([execInIframeSandbox(code), this.transitWait(540, gen)])
-			if (!t2 || gen !== this.runGen) return
-			this.patchEvent(a2Id, {
-				status: sbRes.ok ? "done" : "error",
-				subtitle: `${sbRes.ms.toFixed(0)}ms`,
-				latencyMs: sbRes.ms,
-				isError: !sbRes.ok,
-			})
-
-			if (!(await this.gateStep(sbRes.ok ? "tool_result → ctx · Result" : "tool_err → ctx · Error", gen))) return
-			const outText = sbRes.result || sbRes.stdout
-			this.contextMessages.push(`tool_result(eval): ${jsExpr} => ${outText}`)
-			this.pushEvent({
-				id: this.nextId("obs"),
-				iteration: 2,
-				phase: "observe",
-				messageRole: "tool_result",
-				stopReason: "tool_use",
-				moduleId: "sandbox",
-				fromModule: "sandbox",
-				toModule: "context",
-				direction: "in",
-				badge: sbRes.ok ? "tool_result → ctx" : "tool_err → ctx",
-				title: sbRes.ok ? outText.slice(0, 24) : "Caught exception",
-				subtitle: `origin=${sbRes.origin}`,
-				detail: `origin=${sbRes.origin} · parentDOM=${sbRes.parentBlocked ? "blocked" : "exposed"} · ${sbRes.ms.toFixed(1)} ms\n${sbRes.stdout ? `${sbRes.stdout}\n` : ""}→ ${outText}`,
-				status: sbRes.ok ? "done" : "error",
-				accentRole: "local",
-				isError: !sbRes.ok,
-				latencyMs: sbRes.ms,
-			})
-			if (!(await this.transitWait(560, gen))) return
-
-			if (!(await this.gateStep("end_turn ✓ · Append to Context", gen))) return
-			// A tool result already has an exact answer. Preserve it verbatim in the reply.
-			const answer = sbRes.ok ? `${jsExpr} = ${outText}` : `Sandbox error: ${outText}`
-			this.appendReply(2, answer, "Sandbox", sbRes)
-		} else {
-			// ── Direct Single-Turn (Context ══▶ SoC ══▶ Context end_turn ✓) ──
-			if (!(await this.gateStep("Loop 1 · Reason (read Context)", gen))) return
-			const recentCtx = this.contextMessages.slice(-4).join("\n")
-			const r1 = await this.runReasonStep(
-				1,
-				MODEL_NAME,
-				`You are Siyn Ma's local in-browser Agent runtime (${MODEL_NAME} + opaque iframe sandbox). Answer directly in 1-2 short factual sentences. Never apologize.`,
-				recentCtx,
-				64,
-				gen,
-			)
-			if (!r1) return
-
-			if (!(await this.gateStep("end_turn ✓ · Append to Context", gen))) return
-			const cleanText = !isModelDrift(r1.text)
-				? r1.text
-				: `In-browser runtime active (${MODEL_NAME} ${r1.backend.toUpperCase()} + opaque iframe sandbox). Try "Self-Heal Loop", "Profile Audit", or a JS expression like "2**32".`
-			this.appendReply(1, cleanText, r1.backend.toUpperCase(), r1)
-			if (!(await this.transitWait(500, gen))) return
-		}
-
-		if (gen !== this.runGen) return
-		this.replaySourceEvents = [...this.events]
-		this.running = false
-		this.completed = true
-		this.dirty = true
-	}
-
-	private appendReply(iteration: number, text: string, source: string, result: { ok: boolean; ms: number }): void {
-		this.contextMessages.push(`assistant: ${text}`)
+	private appendReply(iteration: number, source: string, result: PortfolioResult): void {
+		const turnMs = performance.now() - this.turnStartedAt
+		const current = this.events.slice(this.events.map(e => e.phase).lastIndexOf("intake"))
+		const receipt = current.filter(e => e.phase === "observe" && e.badge === "RESULT" && Boolean(e.isError) === !result.ok).at(-1)
+		const operation = receipt?.title ?? current.filter(e => e.phase === "reason").at(-1)?.title ?? source
+		const outcome = result.projects ? operation + " · " + result.projects.length + " projects" : operation
+		this.contextMessages.push(`assistant: ${result.text}`)
 		this.pushEvent({
 			id: this.nextId("final"),
 			iteration,
@@ -1071,73 +644,36 @@ export class AgentSimulator {
 			toModule: "context",
 			direction: "in",
 			badge: result.ok ? "end_turn ✓" : "error",
-			title: "Appended to Thread",
-			subtitle: `${source} · ${Math.round(result.ms)}ms`,
-			detail: text,
+			title: result.choices?.length ? "Awaiting selection · " + result.choices.length + " choices"
+				: outcome,
+			subtitle: `${source} · ${Math.round(turnMs)} ms`,
+			detail: result.text,
 			status: result.ok ? "done" : "error",
 			accentRole: "local",
-			latencyMs: result.ms,
+			latencyMs: turnMs,
 			isError: !result.ok,
 		})
 	}
 
-	private async runEndTurn(
-		iteration: number,
-		ctx: string,
-		fallbackText: string,
-		gen: number,
-	): Promise<void> {
-		const id = this.nextId("final")
-		this.pushEvent({
-			id,
-			iteration,
-			phase: "final",
-			messageRole: "assistant",
-			stopReason: "end_turn",
-			moduleId: "context",
-			fromModule: "soc-core",
-			toModule: "context",
-			direction: "in",
-			badge: "end_turn ✓",
-			title: "Appended to Thread",
-			subtitle: "Synthesizing…",
-			detail: "Synthesizing final assistant turn and exiting while(stop_reason === 'tool_use')…",
-			status: "running",
-			accentRole: "local",
-		})
-		const [synth, alive] = await Promise.all([
-			this.modelClient.generateNote(
-				"Summarize the verified sandbox execution result in one crisp sentence.",
-				ctx,
-				48,
-			),
-			this.transitWait(540, gen),
-		])
-		if (!alive || gen !== this.runGen) return
-		const finalText = !isModelDrift(synth.text) ? synth.text : fallbackText
-		this.contextMessages.push(`assistant: ${finalText}`)
-		this.patchEvent(id, {
-			status: synth.ok ? "done" : "error",
-			subtitle: `${synth.backend.toUpperCase()} · ${synth.ms}ms`,
-			detail: finalText,
-			latencyMs: synth.ms,
-		})
-	}
-
 	public resetThread(): void {
+		this.pendingChoice = null
+		this.modelClient.cancelPending()
 		this.portfolio = { projects: [], selected: null }
-		this.lastSceneAction = ""
-		this.awaitingProject = null
 		this.cancelWaiters()
 		this.runGen++
 		this.events = []
 		this.replaySourceEvents = []
+		this.eventSeq = 1
 		this.contextMessages = []
 		this.currentPrompt = ""
 		this.running = false
 		this.replaying = false
 		this.completed = false
 		this.dirty = true
+	}
+
+	public dismissPendingChoice(): void {
+		this.pendingChoice = null
 	}
 
 	public setAmbient(): void {

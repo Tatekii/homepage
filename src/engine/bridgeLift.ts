@@ -153,10 +153,19 @@ export class BridgeLift extends THREE.Group {
 		this.add(this.callTarget)
 	}
 
-	activate(): void {
-		if (this.elapsed >= 0) return
+	get state(): Indicator {
+		return this.indication ?? "idle"
+	}
+
+	get cabin() {
+		return { deckOffset: this.car.position.y, doorOpening: THREE.MathUtils.clamp((Math.abs(this.landingDoors[0].position.x) - 0.208) / 0.416, 0, 1) }
+	}
+
+	activate(): boolean {
+		if (this.elapsed >= 0) return false
 		this.elapsed = 0
 		this.setIndicator("up")
+		return true
 	}
 
 	update(dtSeconds: number, reducedMotion: boolean): void {

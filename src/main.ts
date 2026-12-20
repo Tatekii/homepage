@@ -1,4 +1,3 @@
-import "./styles/main.css"
 import { AgentSimulator } from "./agent/AgentSimulator"
 import { Commands } from "./commands"
 import type { CommandStage, StageCallbacks } from "./engine/CommandStage"
@@ -10,10 +9,12 @@ function bootstrap() {
 	const viewport = document.querySelector<HTMLElement>("#stage")!
 	const terminalRoot = document.querySelector<HTMLElement>("#terminal")!
 	const agent = new AgentSimulator()
+	agent.loadLocalModel()
 	let stage: CommandStage
-	const terminal = new CommandTerminal(terminalRoot, line => commands.execute(line))
+	const terminal = new CommandTerminal(terminalRoot, line => commands.execute(line), () => agent.initializeRuntime())
 	const commands = new Commands(terminal, agent, () => stage)
 	const callbacks: StageCallbacks = {
+		readTerminal: () => terminal.getScreen(),
 		onTraceUpdate: snap => commands.observe(snap),
 		onContextLost() {
 			stage.dispose()
@@ -29,15 +30,14 @@ function bootstrap() {
 		stage = new SequenceStage(viewport, agent, callbacks)
 	}
 
-	stage.start()
 	void agent.initializeSandbox()
+	stage.start()
 
 	function focusTerminal(event: KeyboardEvent) {
 		if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey ||
 			(event.target instanceof HTMLElement && event.target.closest("input, textarea, [contenteditable=true]"))) return
 		if (event.key === "/" || event.key === "`") {
-			event.preventDefault()
-			terminal.focus()
+			if (terminal.focus(event.key === "/")) event.preventDefault()
 		}
 	}
 	window.addEventListener("keydown", focusTerminal)

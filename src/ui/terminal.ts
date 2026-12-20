@@ -1,43 +1,92 @@
-const firstQuestion = "试试「带我去舰桥」或「推荐一个项目」"
+import { MODEL_DTYPE, MODEL_LOADING_MESSAGE } from "../config/localModel"
+
+const firstQuestion = "Try “show me your projects”"
+type Signal = "boot" | "ready" | "running" | "error"
+type LineKind = "reply" | "tool" | "notice" | "error" | "question"
+export interface TerminalScreen {
+	readonly entries: readonly { kind: LineKind | "command" | "choice" | "link"; text: string }[]
+	readonly draft: string
+	readonly status: string
+	readonly signal: Signal
+	readonly startup: string | null
+	readonly percent: number | null
+}
 
 /** A single command line shared by scene controls and the agent. */
 export class CommandTerminal {
 	private readonly output: HTMLElement
 	private readonly input: HTMLInputElement
 	private readonly prompt: HTMLButtonElement
+	private readonly submit: HTMLButtonElement
+	private readonly bootMessage: HTMLElement
+	private readonly retry: HTMLButtonElement
+	private readonly status: HTMLElement
+	private readonly meter: HTMLElement
 	private readonly listeners = new AbortController()
 	private readonly history: string[] = []
+	private choices: { group: HTMLFieldSetElement; select: (index: number) => void } | null = null
 	private cursor = 0
 	private draft = ""
 	private composing = false
 	private imeKey = false
 	private dismissed = false
+	private suggestion = firstQuestion
+	private signal: Signal = "boot"
+	private signalLabel = MODEL_DTYPE + " weights"
+	private entries: TerminalScreen["entries"] = []
+	private screen?: TerminalScreen
 
-	constructor(private readonly root: HTMLElement, execute: (rawLine: string) => void) {
+	constructor(private readonly root: HTMLElement, execute: (rawLine: string) => void, retryStartup: () => void) {
 		root.innerHTML = `
-			<div class="command-shell" lang="zh-CN">
-				<div id="command-output" class="command-output" role="log" aria-label="对话记录" aria-live="polite" aria-relevant="additions" tabindex="0" hidden></div>
-				<form class="command-line" aria-label="访客对话终端" autocomplete="off">
-					<button class="command-prompt" type="button" aria-label="展开对话记录" title="展开对话记录" aria-controls="command-output" aria-expanded="false" disabled>❯</button>
-					<input class="command-input" type="text" aria-label="输入问题或命令" aria-describedby="command-hint" placeholder="${firstQuestion}" spellcheck="false" autocapitalize="off" autocorrect="off" enterkeyhint="go">
-					<button class="command-submit" type="submit" aria-label="发送" title="发送">
+			<div class="command-shell">
+				<div class="command-head">
+					<button class="command-prompt" type="button" aria-label="Show conversation history" title="Show conversation history" aria-controls="command-output" aria-expanded="false" disabled>
+						<span class="command-mark" aria-hidden="true"></span><span class="command-title" aria-hidden="true">MAGI</span><span class="history-tab" aria-hidden="true"></span>
+					</button>
+					<span class="command-rule" aria-hidden="true"></span>
+					<span class="command-state"><span class="command-reading" role="status">${this.signalLabel}</span></span><span class="command-meter" role="progressbar" aria-label="Current operation progress" aria-valuemin="0" aria-valuemax="100" hidden></span>
+				</div>
+				<div id="command-output" class="command-output" role="log" aria-label="Conversation history" aria-live="polite" aria-relevant="additions" tabindex="0" hidden inert></div>
+				<form class="command-line" aria-label="Command line" autocomplete="off">
+					<span class="input-glyph" aria-hidden="true"></span>
+					<span class="boot-message" role="status">${MODEL_LOADING_MESSAGE}</span>
+					<input class="command-input" type="text" aria-label="Ask a question or enter a command" aria-describedby="command-hint" placeholder="${firstQuestion}" spellcheck="false" autocapitalize="off" autocorrect="off" enterkeyhint="go" disabled hidden>
+					<button class="command-submit" type="submit" aria-label="Send" title="Send" disabled>
 						<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M18 5v6a2 2 0 0 1-2 2H6m4-4-4 4 4 4"/></svg>
 					</button>
+					<button class="command-retry" type="button" hidden>Retry</button>
 				</form>
-				<span class="sr-only" id="command-hint">按回车发送，用上下方向键找回之前的输入，按 Esc 收起记录。</span>
+				<span class="sr-only" id="command-hint">Press Enter to send, Up or Down to recall an input, and Escape to hide the conversation.</span>
 			</div>`
 		this.output = root.querySelector<HTMLElement>(".command-output")!
 		this.input = root.querySelector<HTMLInputElement>(".command-input")!
 		this.prompt = root.querySelector<HTMLButtonElement>(".command-prompt")!
+		this.submit = root.querySelector<HTMLButtonElement>(".command-submit")!
+		this.bootMessage = root.querySelector<HTMLElement>(".boot-message")!
+		this.retry = root.querySelector<HTMLButtonElement>(".command-retry")!
+		this.status = root.querySelector<HTMLElement>(".command-reading")!
+		this.meter = root.querySelector<HTMLElement>(".command-meter")!
 		const options = { signal: this.listeners.signal }
+		this.retry.addEventListener("click", retryStartup, options)
+		this.output.addEventListener("click", event => {
+			if (this.input.disabled) return
+			const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>(".command-choice") : null
+			if (!button || !this.choices?.group.contains(button)) return
+			this.input.value = button.value
+			this.input.form!.requestSubmit()
+			if (event.detail === 0) this.focus()
+		}, options)
 		this.prompt.addEventListener("click", () => {
 			if (this.output.hidden) this.showOutput()
-			else this.collapse()
+			else this.hideOutput()
 		}, options)
 		this.input.addEventListener("compositionstart", () => { this.composing = true }, options)
 		this.input.addEventListener("compositionend", () => { this.composing = false }, options)
 		this.input.addEventListener("keyup", () => { this.imeKey = false }, options)
-		this.input.addEventListener("input", () => { this.cursor = this.history.length }, options)
+		this.input.addEventListener("input", () => {
+			this.cursor = this.history.length
+			this.syncSubmit()
+		}, options)
 		root.addEventListener("keydown", event => {
 			// A candidate-confirming Enter may arrive after compositionend on WebKit.
 			this.imeKey = event.isComposing || this.composing || event.keyCode === 229
@@ -55,21 +104,28 @@ export class CommandTerminal {
 			const step = event.key === "ArrowUp" ? -1 : 1
 			this.cursor = Math.min(this.history.length, Math.max(0, this.cursor + step))
 			this.input.value = this.history[this.cursor] ?? this.draft
+			this.syncSubmit()
 			this.input.setSelectionRange(this.input.value.length, this.input.value.length)
 		}, options)
 		root.querySelector("form")!.addEventListener("submit", event => {
 			event.preventDefault()
+			if (this.input.disabled) return
 			const line = this.input.value.trim()
 			if (!line || this.composing || this.imeKey) return
+			const choices = this.choices
+			this.dismissChoices()
 			if (this.history.at(-1) !== line) this.history.push(line)
 			this.cursor = this.history.length
 			this.input.value = this.draft = ""
+			this.syncSubmit()
 			this.showOutput()
 			const echo = document.createElement("div")
 			echo.className = "command-echo"
 			echo.textContent = `❯ ${line}`
-			this.append(echo)
-			execute(line)
+			this.append(echo, "command", line)
+			const index = choices ? [...choices.group.querySelectorAll("button")].findIndex(button => button.value === line) : -1
+			if (choices && index >= 0) choices.select(index)
+			else execute(line)
 		}, options)
 	}
 
@@ -77,23 +133,98 @@ export class CommandTerminal {
 		this.dismissed = false
 		this.output.hidden = false
 		this.prompt.setAttribute("aria-expanded", "true")
-		this.prompt.setAttribute("aria-label", "收起对话记录")
-		this.prompt.title = "收起对话记录"
+		this.prompt.setAttribute("aria-label", "Hide conversation history")
+		this.prompt.title = "Hide conversation history"
 		this.output.scrollTop = this.output.scrollHeight
 	}
 
-	private append(node: HTMLElement): void {
+	private append(node: HTMLElement, kind: TerminalScreen["entries"][number]["kind"], text = node.textContent ?? "", readFromStart = false): void {
+		// The physical terminal has a short scrollback. The HUD keeps the full conversation.
+		this.entries = [...this.entries.slice(-23), { kind, text: text.slice(0, 6000) }]
+		this.screen = undefined
 		const atBottom = this.output.scrollHeight - this.output.scrollTop - this.output.clientHeight < 4
+		if (/\p{Script=Han}/u.test(node.textContent ?? "")) node.lang = "zh-CN"
 		this.output.append(node)
-		this.prompt.disabled = false
+		this.prompt.disabled = this.input.disabled
 		if (this.output.hidden && !this.dismissed) this.showOutput()
-		else if (atBottom) this.output.scrollTop = this.output.scrollHeight
+		else if (atBottom) {
+			if (readFromStart && node.clientHeight > this.output.clientHeight) {
+				this.output.scrollTop += node.getBoundingClientRect().top - this.output.getBoundingClientRect().top - 12
+			} else this.output.scrollTop = this.output.scrollHeight
+		}
 	}
 
-	write(text: string): void {
+	write(text: string, kind: LineKind = "reply"): void {
 		const line = document.createElement("div")
+		line.className = "command-" + kind
 		line.textContent = text
-		this.append(line)
+		this.append(line, kind)
+	}
+
+	writeProjects(text: string, projects: readonly { id: string; label: string }[]): void {
+		const headings = projects.map((p, i) => `${i + 1}. ${p.label}`)
+		const list = document.createElement("div")
+		list.className = "command-projects"
+		for (const [i, row] of text.split("\n").entries()) {
+			if (i) list.append("\n")
+			const index = headings.findIndex((heading, i) => row === heading || row === heading + " (" + projects[i].id + ")")
+			if (index === -1) list.append(row)
+			else {
+				const title = document.createElement("strong")
+				const number = document.createElement("span")
+				number.textContent = String(index + 1) + ". "
+				title.append(number, projects[index].label)
+				if (row !== headings[index]) {
+					const id = document.createElement("small")
+					id.textContent = row.slice(headings[index].length)
+					title.append(id)
+				}
+				list.append(title)
+			}
+		}
+		this.append(list, "reply", text, true)
+	}
+
+	choose(labels: readonly string[], select: (index: number) => void): void {
+		this.dismissChoices()
+		if (!labels.length) return
+		const group = document.createElement("fieldset")
+		group.className = "command-choices"
+		const chinese = labels.some(label => /\p{Script=Han}/u.test(label))
+		group.setAttribute("aria-label", chinese ? "选择一个选项" : "Choose an option")
+		let list: HTMLElement = group
+		for (const [index, label] of labels.entries()) {
+			if (labels.length > 5 && index === 3) {
+				const more = document.createElement("details")
+				const summary = document.createElement("summary")
+				summary.textContent = chinese ? "更多选项" : "More options"
+				list = document.createElement("div")
+				list.className = "command-more-choices"
+				more.append(summary, list)
+				group.append(more)
+			}
+			const button = document.createElement("button")
+			button.type = "button"
+			button.className = "command-choice"
+			button.value = String(index + 1)
+			const number = document.createElement("span")
+			number.className = "choice-number"
+			number.textContent = String(index + 1)
+			button.append(number, " " + label)
+			list.append(button)
+		}
+		this.choices = { group, select }
+		this.input.placeholder = chinese ? "选一项，或直接回复…" : "Choose an option or type a reply…"
+		this.updateStatus()
+		const visible = labels.length > 5 ? labels.slice(0, 3) : labels
+		this.append(group, "choice", visible.map((label, i) => `${i + 1}. ${label}`).join("    "))
+	}
+
+	dismissChoices(): void {
+		if (this.choices) this.choices.group.disabled = true
+		this.choices = null
+		this.input.placeholder = this.suggestion
+		this.updateStatus()
 	}
 
 	link(label: string, url: string, action?: () => void): void {
@@ -121,11 +252,15 @@ export class CommandTerminal {
 			action()
 		})
 		const line = document.createElement("div")
+		line.className = "command-link"
 		line.append(anchor)
-		this.append(line)
+		this.append(line, "link", label + "  ↗")
 	}
 
 	clear(): void {
+		this.entries = []
+		this.screen = undefined
+		this.dismissChoices()
 		this.output.replaceChildren()
 		this.hideOutput()
 		this.prompt.disabled = true
@@ -135,8 +270,8 @@ export class CommandTerminal {
 		this.dismissed = true
 		this.output.hidden = true
 		this.prompt.setAttribute("aria-expanded", "false")
-		this.prompt.setAttribute("aria-label", "展开对话记录")
-		this.prompt.title = "展开对话记录"
+		this.prompt.setAttribute("aria-label", "Show conversation history")
+		this.prompt.title = "Show conversation history"
 	}
 
 	collapse(): void {
@@ -147,14 +282,85 @@ export class CommandTerminal {
 	}
 
 	suggest(example = firstQuestion): void {
-		this.input.placeholder = example
+		this.suggestion = example
+		if (!this.choices) this.input.placeholder = example
 	}
 
-	focus(): void {
+	setSignal(signal: Signal, label: string): void {
+		if (this.signal !== signal) this.screen = undefined
+		this.signal = signal
+		this.signalLabel = label
+		if (this.root.dataset.signal !== signal) this.root.dataset.signal = signal
+		this.updateStatus()
+	}
+
+	private updateStatus(): void {
+		const waiting = this.signal === "ready" && this.choices !== null
+		const text = waiting ? "Select an option" : this.signalLabel
+		this.root.toggleAttribute("data-awaiting", waiting)
+		if (this.status.textContent !== text) {
+			this.status.textContent = text
+			this.status.title = text
+			this.screen = undefined
+		}
+	}
+
+	setMeter(fraction: number | null): void {
+		if (this.meter.hidden !== (fraction === null)) this.screen = undefined
+		this.meter.hidden = fraction === null
+		if (fraction === null) return
+		const percentage = String(Math.round(fraction * 100))
+		if (this.meter.getAttribute("aria-valuenow") !== percentage) {
+			this.screen = undefined
+			this.meter.setAttribute("aria-valuenow", percentage)
+			this.meter.style.setProperty("--meter-fill", percentage + "%")
+		}
+	}
+
+	setStartup(message: string | null, canRetry = false): void {
+		const locked = message !== null
+		if (this.input.disabled !== locked) {
+			this.screen = undefined
+			this.input.disabled = locked
+			this.input.hidden = locked
+			this.output.inert = locked
+			this.prompt.disabled = locked || !this.output.childElementCount
+			this.bootMessage.hidden = !locked
+			this.syncSubmit()
+		}
+		if (locked && this.bootMessage.textContent !== message) {
+			this.bootMessage.textContent = message
+			this.screen = undefined
+		}
+		this.retry.hidden = !canRetry
+		this.submit.hidden = canRetry
+	}
+
+	private syncSubmit(): void {
+		this.submit.disabled = this.input.disabled || !this.input.value.trim()
+		this.screen = undefined
+	}
+
+	/** The same output and input line on the wall, including commands with no agent turn. */
+	getScreen(): TerminalScreen {
+		return this.screen ??= {
+			entries: this.entries, draft: this.input.value, signal: this.signal,
+			status: this.status.textContent ?? this.signalLabel,
+			startup: this.input.disabled ? this.bootMessage.textContent : null,
+			percent: this.meter.hidden ? null : Number(this.meter.getAttribute("aria-valuenow")),
+		}
+	}
+
+	focus(command = false): boolean {
+		if (this.input.disabled) return false
+		if (command && !this.input.value) this.input.value = "/"
+		this.syncSubmit()
 		this.input.focus({ preventScroll: true })
+		return true
 	}
 
 	dispose(): void {
+		this.dismissChoices()
 		this.listeners.abort()
 		this.root.replaceChildren()
 	}

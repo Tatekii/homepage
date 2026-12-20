@@ -19,22 +19,22 @@ export const MAGI_STATES = {
 	fault:   { color: 0xff6154, label: "FAULT",   mode: 4 },
 } as const
 
-function roleFor(module: ModuleSlotId): MagiRole {
+export function magiRoleFor(module: ModuleSlotId): MagiRole {
 	return module === "soc-core" ? "model" : module === "context" ? "context" : "tools"
 }
 
-// The room follows the running thread even while the operator inspects an earlier event.
+// Device gates describe availability. Events describe the current or replayed operation.
 export function getMagiStates(snap: TraceSnapshot): Record<MagiRole, MagiState> {
 	const { model, sandbox, armed } = snap.gate
 	const states: Record<MagiRole, MagiState> = {
-		model: model.phase === "loading" ? "busy" : model.phase === "ready" ? "ready" : "standby",
-		context: armed || snap.events.length ? "ready" : "standby",
+		model: model.work || model.phase === "loading" ? "busy" : model.phase === "ready" ? "ready" : "standby",
+		context: armed || snap.contextCount || snap.events.length ? "ready" : "standby",
 		tools: sandbox === "checking" ? "busy" : sandbox === "ready" ? "ready" : "standby",
 	}
 	const ev = snap.events.at(-1)
 	if (ev && (snap.running || snap.replaying)) {
 		const activity = snap.pausedNextLabel ? "hold" : "busy"
-		states[roleFor(ev.moduleId)] = activity
+		states[magiRoleFor(ev.moduleId)] = activity
 		// Inference reads the thread; a tool observation writes a result back to it.
 		if (ev.phase === "observe" || (ev.phase === "reason" && ev.fromModule === "context")) states.context = activity
 		if (ev.phase === "final" && ev.status === "running") states.model = activity
@@ -43,7 +43,7 @@ export function getMagiStates(snap: TraceSnapshot): Record<MagiRole, MagiState> 
 		const previous = snap.events.at(-2)
 		const source = ev.phase !== "final" ? ev.moduleId
 			: previous && (previous.isError || previous.status === "error") ? previous.moduleId : "soc-core"
-		states[roleFor(source)] = "fault"
+		states[magiRoleFor(source)] = "fault"
 	}
 	if (model.phase === "error") states.model = "fault"
 	if (sandbox === "error") states.tools = "fault"

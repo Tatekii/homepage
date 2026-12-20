@@ -10,7 +10,7 @@ export type LoopPhase = "idle" | "context" | "reason" | "tool" | "end_turn"
 
 export type StepMode = "run" | "step"
 
-export type ModuleSlotId = "soc-core" | "context" | "vfs" | "sandbox" | "worker"
+export type ModuleSlotId = "soc-core" | "context" | "vfs" | "sandbox" | "worker" | "scene"
 
 export type ThreadMessageRole = "user" | "assistant" | "tool_result"
 
@@ -32,10 +32,14 @@ export interface LoopEvent {
 	accentRole: ColorRole
 	isError?: boolean
 	latencyMs?: number
+	generatedTokens?: number
+	evaluatedOptions?: number
 }
 
 export interface RuntimeGate {
 	sandbox: "idle" | "checking" | "ready" | "error"
+	probe: "iframe" | "worker" | null
+	sandboxProbe: { iframeMs: number; workerMs: number } | null
 	sandboxDetail: string
 	model: LocalModelStatus
 	armed: boolean

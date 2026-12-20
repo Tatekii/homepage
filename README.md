@@ -20,38 +20,44 @@ pnpm preview
 
 ## Terminal
 
-A conversation can start like this:
+Try these three turns in the same tab.
 
 ```text
-❯ 看看你做过的项目
-❯ 打开第二个
-❯ 我想给你写邮件聊聊这个项目
+❯ Show me your projects
+❯ Open the second one
+❯ I'd like to email you about this project
 ```
 
-The sandbox returns a numbered list from the portfolio. The second turn opens the corresponding repository in a new tab. Back in the terminal, the third turn prepares an editable draft with that project's name and URL and hands it to the visitor’s mail handler. The terminal keeps a draft link if the browser needs another click. Project references belong to the current tab. Reloading the page or entering `重新开始` starts a fresh conversation.
+The sandbox returns a numbered list from the portfolio. The second turn can open the chosen repository in a new tab. Back in the terminal, the third turn prepares an editable draft with that project's name and URL. The terminal retains a link to the verified destination so visitors can open the tab or draft themselves if their browser requires another click. Reload the page or enter `/cancel` to clear the conversation context.
 
-Free-form turns load SmolLM2 in a browser worker. Tool vocabulary narrows the menu and supplies a score prior for constrained decoding. Try “先去舰桥，再呼叫电梯”, “我对视频开发感兴趣，帮我推荐一个项目”, or “写一句出发前的舰桥广播”. Recommendations read the sandbox catalog, rank its entries with the model and retrieve the selected record. The bridge radio generates short English transmissions. The terminal shows the selected tool and elapsed time. Explicit commands also work offline after the page loads.
+Opening the page starts SmolLM2-135M-Instruct in a browser worker. The first visit downloads the quantized model. Later visits reuse the browser cache when available. The terminal unlocks when the model and sandbox are both ready. If startup fails, use **Retry** in the terminal.
+
+Natural-language questions in English and Chinese go to the local agent. Project references, such as “the second one” or “这个项目”, use the current tab’s conversation. The terminal shows tool activity and results.
+
+Use a slash command for a direct operation.
 
 | Command | Action |
 | --- | --- |
-| `help` | List common commands. |
-| `whoami`, `experience`, `projects`, `contact` | Read the profile, work history, project list or contact details. |
-| `open <id>` | Open a link listed by the terminal. |
-| `mail [subject]` | Open the default mail client with a draft. Add a body after a vertical bar. |
-| `intro <project>` | Draft an introduction about a listed project, for example `intro jiratata`. |
-| `scan` | Run the sandbox check in an iframe and worker. |
-| `status`, `trace` | Inspect the current runtime or recent tool events. |
-| `view [id]` | List cameras or choose a view such as `hall`, `bridge`, `magi`, `vice` or `lift`. |
-| `lift` | Move to the bridge lift and call its car. |
-| `init`, `run <prompt>` | Initialize the browser model or submit a task. |
-| `cancel` | Cancel the pending prompt or current task. A model download already in progress continues. |
-| `clear` | Clear terminal output. |
+| `/help`, `/help zh` | Read the command reference in English or Chinese. |
+| `/whoami`, `/experience`, `/projects`, `/contact` | Read the profile, work history, project list or contact details from the sandbox. |
+| `/open <id>` | Open a destination from the portfolio, such as `/open github`. |
+| `/mail [subject]` | Open an editable draft. Add a body after a vertical bar. |
+| `/intro <project>` | Draft an introduction about a listed project, for example `/intro jiratata`. |
+| `/scan` | Run the sandbox check in an iframe and worker. |
+| `/trace`, `/status` | Inspect tool events or the runtime state. |
+| `/view [id]`, `/lift` | List cameras, switch to a view such as `/view bridge`, or call the bridge lift. |
+| `/run <prompt>` | Send the prompt through the same agent as ordinary conversation. |
+| `/cancel`, `/clear` | Reset the conversation or clear the visible terminal output. |
 
-Short aliases include `关于` for `whoami`, `项目` for `projects` and `叫电梯` for `lift`. Press `/` to focus the terminal.
-
-The model loads on demand for conversation, `init` or `run`. Its first use downloads quantized SmolLM2-135M-Instruct. Portfolio commands and sandbox checks work independently of the model.
+Ordinary input, including single words such as “projects” or “lift”, goes to the agent. When it asks for clarification, choose an option or type a reply in the same terminal. The exact keyboard shortcuts `?`, `cancel` and `clear` operate the terminal directly. Press `/` to start a command, the backtick key to focus the input, or Escape to hide the conversation.
 
 ## Scene controls
+
+From `/?view=bridge-axis`, the low front-wall terminal shows the live input line, recent CLI output and startup status. The suspended terrain above the basin shows tool latency and traffic. The bridge table and operator monitors read the three MAGI circuits.
+
+Try `Call the elevator; report the current room state`. The agent reads the control-room skill and chooses tools locally with SmolLM2. The second step reads the car and door state from the scene. You can also ask for a camera position, a duty for one crew group, a lighting setting or a holographic layer.
+
+The numbered choices resolve uncertainty within the current task. After a selection, the agent continues from the latest tool result. Use `/trace` to inspect the calls and their measured durations.
 
 Drag to orbit and scroll or pinch to zoom. Click the physical bridge lift panel to call the car. Open a camera directly with a URL such as `/?view=vice-bay` or `/?view=bridge-deck`.
 
