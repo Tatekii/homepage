@@ -40,9 +40,9 @@ function sceneToolName(action: SceneAction) {
 	return "scene." + (action.type === "edit" ? action.edit.op : action.type)
 }
 
-function describeScene({ renderer, view, lift, projection, lighting, crew }: SceneSnapshot): string {
+function describeScene({ location, renderer, view, lift, projection, lighting, crew }: SceneSnapshot): string {
 	const assignments = crew.map(({ group, task }) => group + "=" + task).join(", ")
-	return `Room ${renderer}. Camera=${view}, elevator=${lift}, projection=${projection}, lights=${lighting}. Crew: ${assignments}.`
+	return `Room ${location} (${renderer}). Camera=${view}, elevator=${lift}, projection=${projection}, lights=${lighting}. Crew: ${assignments}.`
 }
 
 export class AgentSimulator {
@@ -283,16 +283,16 @@ export class AgentSimulator {
 					return reply.text.trim().toLowerCase()
 				}
 				const path = prompt.match(/\b[a-z][a-z0-9-]*(?:\/\d+)+\b/i)?.[0] ?? (this.lastObject?.includes("/") ? this.lastObject : undefined)
-				const live = chosen ? undefined : await stage().readScene(path)
+				const live = chosen ? stage().getSceneSnapshot() : await stage().readScene(path)
 				if (gen !== this.runGen) return cancelled
-				const edit = live?.nodes && await planEdit(prompt, live.nodes, this.lastObject, decode, async (text, samples) => {
+				const edit = !chosen && live?.nodes && await planEdit(prompt, live.nodes, this.lastObject, decode, async (text, samples) => {
 					const options = Object.entries(samples).map(([id, pair]) => ({ id, title: id, examples: pair[Number(zh)].split(" / ") }))
 					return (await infer("Reading scene objects", options, text)).text
 				})
 				if (gen !== this.runGen) return cancelled
 				const call: Operation = edit && edit !== "keep" ? { kind: "scene", action: { type: "edit", edit } }
 					: await nextPlaygroundAction(skill.content, this.portfolio, prompt, infer,
-						edit === "keep" ? "keep" : chosen, index === 0 ? pending?.options : undefined)
+						edit === "keep" ? "keep" : chosen, index === 0 ? pending?.options : undefined, live?.location)
 				if (gen !== this.runGen) return cancelled
 				if (call.kind === "clarify") {
 					this.pendingChoice = { prompt, remaining: parts.slice(index + 1), options: call.options }
@@ -329,7 +329,9 @@ export class AgentSimulator {
 		if (call.kind === "scene") {
 			const start = performance.now()
 			return this.traceTool("scene", sceneToolName(call.action), JSON.stringify(call.action), iteration, gen, async () => {
+				const previousLocation = stage.getSceneSnapshot().location
 				const { ok, text, scene } = await stage.executeScene(call.action)
+				if (ok && gen === this.runGen && scene.location !== previousLocation) this.lastObject = undefined
 				if (ok && gen === this.runGen && call.action.type === "edit") {
 					const edit = call.action.edit
 					if ("id" in edit) this.lastObject = edit.id
@@ -339,11 +341,13 @@ export class AgentSimulator {
 			})
 		}
 		if (call.kind === "radio") {
-			const reply = await this.runReasonStep(iteration, "Bridge radio", "",
-				"One short line of fictional duty officer dialogue.\n" + describeScene(stage.getSceneSnapshot()) +
+			const scene = stage.getSceneSnapshot()
+			const channel = scene.location === "control" ? "Bureau intercom" : scene.location === "resonant" ? "Field radio" : "Bridge radio"
+			const reply = await this.runReasonStep(iteration, channel, "",
+				"One short line of fictional duty officer dialogue.\n" + describeScene(scene) +
 				"\nVisitor: " + prompt.slice(0, 700) + "\nDuty officer: All stations,", 40, gen, undefined, true)
 			if (!reply) return cancelled
-			return { ...reply, text: reply.ok ? "Bridge radio · All stations, " + reply.text.split("\n")[0].trim() : reply.text }
+			return { ...reply, text: reply.ok ? channel + " · All stations, " + reply.text.split("\n")[0].trim() : reply.text }
 		}
 		const runInSandbox = (name: string, program: string, input?: unknown) => this.traceTool("sandbox", name, name, iteration, gen, async () => {
 			const reply = await execInIframeSandbox(program, 2400, input)

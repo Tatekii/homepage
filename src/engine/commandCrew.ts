@@ -67,9 +67,47 @@ function footwear(x: number, y: number, z: number): Part[] {
 }
 
 type Haircut = "knot" | "crop" | "bob" | "quiff"
+type Officer = "lead" | "deputy"
+
+const flightSuit = 0x50686f
+const overcoat = { lead: 0xb65540, deputy: 0x818771 }
+
+// A shallow communications shell sits clear of the bridge of the nose. Its
+// side plates and microphone turn with the operator, independently of the coat.
+function flightHelmet(officer: Officer): Part[] {
+	const enamel = officer === "lead" ? 0x3d535e : 0xccc2a2
+	const band = (y: number, height: number, radius: number, angle: number): THREE.BufferGeometry =>
+		new THREE.CylinderGeometry(radius, radius, height, 24, 1, true, Math.PI - angle, angle * 2)
+			.scale(1, 1, 1.1).translate(0, y, 0)
+	const parts: Part[] = [
+		[sections([[0.076, 0.056, 0.055], [0.095, 0.054, 0.055], [0.112, 0.044, 0.043],
+			[0.121, 0.026, 0.024], [0.124, 0.012, 0.012]]), enamel, 0, 0, 0],
+		[sections([[0.073, 0.055, 0.057], [0.078, 0.057, 0.058]]), boots, 0, 0, 0],
+		[band(0.083, 0.009, 0.0565, 1.32), 0xf0a14d, 0, 0, 0],
+		[band(0.095, 0.003, 0.055, 0.65), 0xc5cbc0, 0, 0, 0],
+		[sections([[0.072, 0.05, 0.063, -0.006], [0.074, 0.054, 0.063, -0.005],
+			[0.078, 0.054, 0.058, -0.002]]), trim, 0, 0, 0],
+		[box(0.037, 0.016, 0.012), trim, 0, 0.087, 0.052],
+		[box(0.025, 0.003, 0.004), 0xebba77, 0, 0.09, 0.059],
+	]
+	for (const side of [-1, 1]) {
+		parts.push([box(0.010, 0.057, 0.026).rotateZ(side * 0.15), enamel, side * 0.051, 0.066, 0.007])
+		for (let i = 0; i < 3; i++) parts.push(
+			[box(0.004, 0.011, 0.004).rotateZ(side * 0.53), boots, side * (0.051 - i * 0.0004), 0.099, i * 0.007 - 0.007])
+		for (const [radius, offset, color] of [[0.022, 0.055, boots], [0.018, 0.059, enamel],
+			[0.012, 0.063, 0x9b3e26], [0.005, 0.065, 0xe0b684]]) {
+			parts.push([new THREE.CylinderGeometry(radius, radius, 0.005, 12).rotateZ(Math.PI / 2), color, side * offset, 0.053, 0.003])
+		}
+	}
+	const stem = new THREE.CatmullRomCurve3([[0.059, 0.042, 0], [0.055, 0.034, -0.036], [0.039, 0.031, -0.05], [0.021, 0.031, -0.054]]
+		.map(p => new THREE.Vector3(...p)))
+	parts.push([new THREE.TubeGeometry(stem, 10, 0.0017, 5, false), trim, 0, 0, 0],
+		[oval(0.009, 0.004, 0.004), boots, 0.02, 0.031, -0.054])
+	return parts
+}
 
 /** The face terminates at the same hairline ring from which the hair grows. */
-function makeHead(style: Haircut, w: number, skin: number, hair: number) {
+function makeHead(style: Haircut, w: number, skin: number, hair: number, flight: boolean, officer?: Officer) {
 	const fitted = style === "knot" || style === "bob"
 	const profile = [[0.001, 0.013, 0.015, -0.002], [0.016, fitted ? 0.024 : 0.031, 0.032, -0.003],
 		[0.035, w - 0.005, 0.041, 0], [0.056, w, 0.045, 0], [0.078, w, 0.043, 0],
@@ -81,7 +119,7 @@ function makeHead(style: Haircut, w: number, skin: number, hair: number) {
 		return [THREE.MathUtils.lerp(a[1], b[1], t), THREE.MathUtils.lerp(a[2], b[2], t), THREE.MathUtils.lerp(a[3], b[3], t)]
 	}
 	function shell(isHair: boolean) {
-		const g = new THREE.CylinderGeometry(1, 1, 1, 24, 12, true)
+		const g = new THREE.CylinderGeometry(1, 1, 1, flight ? 36 : 24, flight ? 16 : 12, true)
 		const p = g.getAttribute("position")
 		for (let i = 0; i < p.count; i++) {
 			const x = p.getX(i), z = p.getZ(i), t = p.getY(i) + 0.5
@@ -107,6 +145,11 @@ function makeHead(style: Haircut, w: number, skin: number, hair: number) {
 			}
 			const crown = isHair ? t * (style === "quiff" ? 0.015 : 0.004) : 0
 			const part = isHair && style === "quiff" ? -0.010 * t * t : 0
+			if (flight && !isHair && z < -0.98) {
+				// A single crease in the cheek mesh keeps the profile continuous.
+				const bridge = THREE.MathUtils.smoothstep(y, 0.04, 0.045) * (1 - THREE.MathUtils.smoothstep(y, 0.045, 0.062))
+				depth += 0.0058 * bridge * Math.max(0, 1 - Math.abs(x) * 5)
+			}
 			p.setXYZ(i, width * x + part, y + crown, center + depth * z)
 		}
 		g.computeVertexNormals()
@@ -124,9 +167,13 @@ function makeHead(style: Haircut, w: number, skin: number, hair: number) {
 		return g
 	}
 	const parts: Part[] = [[shell(false), skin, 0, 0, 0], [shell(true), hair, 0, 0, 0],
-		[oval(0.020, 0.027, 0.019), skin, 0, 0.002, 0.002],
-		[oval(0.005, 0.010, 0.006), skin, 0, 0.046, -0.043],
-		[oval(0.008, 0.0013, 0.002), 0x955d55, 0, 0.032, -0.041]]
+		[oval(0.020, 0.027, 0.019), skin, 0, 0.002, 0.002]]
+	if (flight) {
+		const lips = new THREE.Shape().moveTo(-0.008, -0.0007).quadraticCurveTo(0, 0.0016, 0.008, -0.0007)
+			.quadraticCurveTo(0, -0.0005, -0.008, -0.0007)
+		parts.push([patch(lips, 0, 0.032, 0.0007, 0), 0x753e39, 0, 0, 0])
+	} else parts.push([oval(0.005, 0.010, 0.006), skin, 0, 0.046, -0.043],
+		[oval(0.008, 0.0013, 0.002), 0x955d55, 0, 0.032, -0.041])
 	const white = new THREE.Shape().moveTo(-0.010, 0).quadraticCurveTo(-0.001, 0.0064, 0.010, 0.0006)
 		.quadraticCurveTo(0.002, -0.0037, -0.010, 0)
 	const iris = new THREE.Shape().absellipse(0, 0, 0.0031, 0.0027, 0, Math.PI * 2, false, 0)
@@ -137,10 +184,28 @@ function makeHead(style: Haircut, w: number, skin: number, hair: number) {
 	for (const side of [-1, 1]) {
 		const x = side * 0.0175, tilt = -side * 0.08
 		parts.push([patch(white, x, 0.059, 0.0007, tilt), 0xd8cabe, 0, 0, 0],
-			[patch(iris, x + 0.0004, 0.0597, 0.0011, tilt), 0x504541, 0, 0, 0],
+			[patch(iris, x + 0.0004, 0.0597, 0.0011, tilt), flight ? 0x262b32 : 0x504541, 0, 0, 0],
 			[patch(lid, x, 0.059, 0.0015, tilt), 0x503938, 0, 0, 0],
-			[patch(brow, x, 0.0672, 0.0008, tilt), hair, 0, 0, 0],
+			[patch(brow, x, 0.0672, 0.0008, tilt), flight ? 0x49302a : hair, 0, 0, 0],
 			[oval(0.006, 0.011, 0.007), skin, side * w, 0.048, 0.001])
+	}
+	if (flight) {
+		const reflection = new THREE.Shape().absellipse(0, 0, 0.00075, 0.00075, 0, Math.PI * 2, false, 0)
+		for (const side of [-1, 1]) parts.push([patch(reflection, side * 0.0175, 0.0607, 0.0016, 0), 0xfaf3cc, 0, 0, 0])
+		if (officer) return assembly([...parts, ...flightHelmet(officer)])
+		if (style === "bob") {
+			for (const side of [-1, 1]) parts.push(
+				[sections([[-0.003, 0.001, 0.003, -0.026], [0.018, 0.01, 0.017, -0.022],
+					[0.062, 0.011, 0.02, -0.019], [0.09, 0.006, 0.013, -0.012]]), hair, side * 0.038, 0, 0],
+				[sections([[0.003, 0.003, 0.001, 0.026], [0.02, 0.017, 0.019, 0.016],
+					[0.064, 0.014, 0.02, 0.012], [0.089, 0.007, 0.014, 0.013]]), hair, side * 0.036, 0, 0])
+			for (let i = -2; i <= 2; i++) {
+				const edge = 0.068 + 0.003 * Math.cos(4 * i)
+				parts.push([sections([[edge, 0.0005, 0.001, -0.044], [0.076, 0.01, 0.006, -0.043],
+					[0.089, 0.012, 0.012, -0.036], [0.106, 0.007, 0.008, -0.016]])
+					.rotateZ(0.14 + 0.06 * i), i % 2 ? 0x723e32 : hair, 0.011 + 0.018 * i, 0, 0.003 * i * i])
+			}
+		}
 	}
 	if (style === "knot") parts.push([oval(0.026, 0.025, 0.026), hair, 0, 0.079, 0.052],
 		[oval(0.017, 0.006, 0.013), 0x85604d, 0, 0.061, 0.044])
@@ -148,14 +213,22 @@ function makeHead(style: Haircut, w: number, skin: number, hair: number) {
 	parts.push([oval(0.007, 0.014, 0.014), trim, ear, 0.054, 0.002],
 		[box(0.004, 0.004, 0.043), trim, ear + 0.003, 0.043, -0.020, -0.27],
 		[oval(0.005, 0.004, 0.006), boots, ear + 0.002, 0.037, -0.040])
+	if (flight) {
+		const radius = ear + 0.005, rise = style === "quiff" ? 0.067 : 0.059
+		parts.push([new THREE.TorusGeometry(radius, 0.0032, 5, 16, Math.PI).scale(1, rise / radius, 1.7), boots, 0, 0.054, 0.003])
+		for (const sign of [-1, 1]) parts.push(
+			[oval(0.011, 0.021, 0.019), trim, sign * ear, 0.054, 0.003],
+			[oval(0.006, 0.015, 0.015), 0xe3824d, sign * (ear + 0.008), 0.054, 0.003])
+	}
 	return assembly(parts)
 }
 
-function makeUniform(fitted: boolean) {
+function makeUniform(fitted: boolean, flight: boolean, officer?: Officer) {
 	const shoulder = fitted ? 0.077 : 0.088
+	const cloth = officer ? overcoat[officer] : flight ? flightSuit : coat
 	const parts: Part[] = [
 		[sections([[0, 0.064, 0.047], [0.020, 0.073, 0.050], [0.067, fitted ? 0.057 : 0.071, 0.042],
-			[0.125, shoulder - 0.005, 0.054], [0.150, shoulder, 0.050], [0.173, 0.042, 0.035]]), coat, 0, 0, 0],
+			[0.125, shoulder - 0.005, 0.054], [0.150, shoulder, 0.050], [0.173, 0.042, 0.035]]), cloth, 0, 0, 0],
 		[sections([[0, 0.038, 0.035], [0.026, 0.030, 0.030]]), trim, 0, 0.163, 0],
 		[sections([[0, 0.075, 0.052], [0.012, fitted ? 0.070 : 0.074, 0.050]]), trim, 0, 0.026, 0],
 		[box(0.019, 0.010, 0.004), 0xb0a689, 0, 0.032, -0.052],
@@ -164,24 +237,59 @@ function makeUniform(fitted: boolean) {
 		[new THREE.CylinderGeometry(1, 1, 0.006, 8, 1, true, -0.68, 1.36)
 			.scale(shoulder - 0.003, 1, 0.055), 0x7a8586, 0, 0.129, 0],
 	]
+	if (officer) {
+		const hem = officer === "lead" ? -0.054 : -0.124
+		parts.push(
+			[sections([[hem, 0.09, 0.069, 0.007], [hem + 0.023, 0.088, 0.065, 0.005],
+				[-0.003, 0.077, 0.055], [0.026, 0.075, 0.05]]), cloth, 0, 0, 0],
+			[sections([[0.147, 0.069, 0.053], [0.171, 0.055, 0.049],
+				[0.183, 0.049, 0.044]]), trim, 0, 0, 0],
+			[box(0.006, 0.120, 0.015), trim, 0, 0.094, -0.048],
+			[box(0.012, 0.008, 0.004), 0xc2a982, 0, 0.135, -0.057],
+			[box(0.024, 0.014, 0.006), boots, 0, 0.134, 0.055],
+			[box(0.017, 0.003, 0.004), 0xe6954f, 0, 0.134, 0.058])
+	}
 	for (const s of [-1, 1]) {
-		parts.push([box(0.019, 0.032, 0.009).rotateZ(s * (fitted ? 0.54 : 0.30)), 0xdadad0, s * 0.019, 0.157, -0.036])
+		if (!officer) parts.push([box(0.019, 0.032, 0.009).rotateZ(s * (fitted ? 0.54 : 0.30)), 0xdadad0, s * 0.019, 0.157, -0.036])
 		parts.push([box(0.035, 0.010, 0.044).rotateZ(-s * 0.26), piping, s * (shoulder - 0.018), 0.157, 0])
+		// Flight restraints follow the torso when a seated operator leans to work.
+		if (officer) {
+			parts.push([box(0.011, 0.045, 0.012).rotateZ(-s * 0.24).rotateY(-s * 0.38), trim, s * 0.044, 0.13, -0.042],
+				[box(0.025, 0.018, 0.006), boots, s * 0.045, 0.074, -0.035],
+				[box(0.027, 0.009, 0.006), trim, s * 0.045, 0.08, -0.038],
+				[box(0.011, 0.101, 0.006).rotateZ(-s * 0.22), trim, s * 0.036, 0.084, 0.045],
+				[box(0.015, 0.013, 0.005), 0xc1af89, s * 0.036, 0.084, 0.051])
+		} else if (flight) parts.push(
+			[box(0.019, 0.133, 0.013).rotateZ(-s * 0.29), boots, s * 0.031, 0.098, -0.043],
+			[box(0.015, 0.09, 0.006).rotateZ(-s * 0.29), 0xcb723c, s * 0.036, 0.114, -0.052],
+			[box(0.024, 0.016, 0.008).rotateZ(-s * 0.29), 0xc3c6bc, s * 0.027, 0.084, -0.055])
 	}
 	return assembly(parts)
 }
 
-function makeOperator(style: Haircut, skin: number, hair: number) {
+function makeOperator(style: Haircut, skin: number, hair: number, flight: boolean, officer?: Officer) {
 	const fitted = style === "knot" || style === "bob"
+	const sleeveColor = officer ? overcoat[officer] : flight ? flightSuit : coat
 	const w = fitted ? 0.041 : 0.045
-	const sleeve = assembly([
-		[sections([[-0.105, 0.020, 0.022], [-0.041, 0.025, 0.028], [-0.006, 0.029, 0.030], [0.013, 0.018, 0.021]]), coat, 0, 0, -0.010, 0.20],
-		[oval(0.022, 0.022, 0.022), coat, 0, -0.103, -0.030],
-		[new THREE.CylinderGeometry(0.020, 0.016, 0.098, 8), coat, 0, -0.119, -0.072, 1.18],
+	const sleeve: Part[] = [
+		[sections([[-0.105, 0.020, 0.022], [-0.041, 0.025, 0.028], [-0.006, 0.029, 0.030], [0.013, 0.018, 0.021]]), sleeveColor, 0, 0, -0.010, 0.20],
+		[oval(0.022, 0.022, 0.022), sleeveColor, 0, -0.103, -0.030],
+		[new THREE.CylinderGeometry(0.020, 0.016, 0.098, 8), sleeveColor, 0, -0.119, -0.072, 1.18],
 		[new THREE.CylinderGeometry(0.017, 0.016, 0.016, 8), trim, 0, -0.134, -0.116, 1.18],
-		[oval(0.017, 0.012, 0.021), skin, 0, -0.138, -0.135],
-	])
-	return { fitted, head: makeHead(style, w, skin, hair), sleeve }
+		[oval(0.017, 0.012, flight ? 0.015 : 0.021), officer ? boots : skin, 0, -0.138, -0.135],
+	]
+	if (flight) {
+		sleeve.push([new THREE.CylinderGeometry(0.026, 0.027, 0.016, 12), trim, 0, -0.03, -0.015, 0.20],
+			[new THREE.CylinderGeometry(0.027, 0.027, 0.004, 12), 0xdda14a, 0, -0.028, -0.015, 0.20],
+			[oval(0.0055, 0.006, 0.012).rotateY(-0.52), officer ? boots : skin, 0.014, -0.143, -0.135])
+		if (officer) sleeve.push([new THREE.CylinderGeometry(0.020, 0.020, 0.006, 12), 0xefe3bc, 0, -0.127, -0.097, 1.18])
+		for (let i = 0; i < 4; i++) {
+			const length = i === 0 || i === 3 ? 0.01 : 0.013
+			sleeve.push([oval(0.0038, 0.0047, length), officer ? boots : skin, 0.0075 * (i - 1.5), -0.142, -0.149, -0.46])
+		}
+	}
+	return { fitted, officer, head: makeHead(style, w, skin, hair, flight, officer), sleeve: assembly(sleeve),
+		coat: officer ? makeUniform(fitted, true, officer) : undefined }
 }
 
 type Stop = readonly [x: number, z: number]
@@ -189,6 +297,7 @@ type Activity = "observe" | "operate" | "report" | "listen"
 
 interface Figure {
 	duty: Duty
+	officer?: Officer
 	task: LoopPhase
 	post: THREE.Group
 	person: THREE.Group
@@ -216,6 +325,7 @@ const angleDifference = (a: number, b: number) => Math.atan2(Math.sin(a - b), Ma
 const onDuty = (f: Figure, phase: LoopPhase) => f.task === phase || (phase === "end_turn" && f.task !== "tool")
 // Relative to the leaning torso, this puts the underside of the palm on the keycaps.
 const seatedArmPitch = 0.47
+const helmArmPitch = 0.63 // The yoke is higher than the surrounding keybeds.
 
 export class CommandCrew {
 	private readonly orders: Record<CrewGroup, CrewTask> = { watch: "auto", chart: "auto", service: "auto", console: "auto" }
@@ -226,11 +336,9 @@ export class CommandCrew {
 	private readonly footprint = new THREE.CircleGeometry(1, 12).rotateX(-Math.PI / 2).scale(0.15, 1, 0.085)
 	private readonly contact = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false })
 
-	private readonly operators = [
-		makeOperator("knot", 0xc38c70, 0x3b2e35), makeOperator("crop", 0xba8267, 0x302c30),
-		makeOperator("bob", 0xe0af8c, 0x754737), makeOperator("quiff", 0xd3a17d, 0x464958),
-	]
-	private readonly jackets = { fitted: makeUniform(true), straight: makeUniform(false) }
+	private readonly operators
+	private readonly officers
+	private readonly jackets
 	// The hip is the pivot, so a planted boot stays on the deck as its partner swings.
 	private readonly standingLeg = assembly([
 		[sections([[-0.148, 0.022, 0.025], [-0.129, 0.024, 0.026], [-0.105, 0.027, 0.029, -0.002],
@@ -245,10 +353,18 @@ export class CommandCrew {
 		...footwear(side * 0.048, 0.035, -0.118),
 	]))
 
-	constructor(toonMap: THREE.DataTexture) {
+	constructor(toonMap: THREE.DataTexture, private readonly wardrobe: "command" | "flight" = "command") {
+		const flight = wardrobe === "flight"
+		this.operators = [
+			makeOperator("knot", 0xc38c70, 0x3b2e35, flight), makeOperator("crop", 0xba8267, 0x302c30, flight),
+			makeOperator("bob", 0xe0af8c, flight ? 0x945340 : 0x754737, flight), makeOperator("quiff", 0xd3a17d, 0x464958, flight),
+		]
+		this.officers = flight ? [makeOperator("knot", 0xd9a57b, 0x302526, true, "lead"),
+			makeOperator("crop", 0xb87e5e, 0x29242b, true, "deputy")] : []
+		this.jackets = { fitted: makeUniform(true, flight), straight: makeUniform(false, flight) }
 		this.material = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonMap })
 		this.watchUniform = this.material.clone()
-		this.watchUniform.color.setHex(0xbcb2b6)
+		this.watchUniform.color.setHex(flight ? 0xffffff : 0xbcb2b6)
 		this.chartUniform = this.material.clone()
 		this.chartUniform.color.setHex(0xb6cfc9)
 		const shade = new Float32Array(this.footprint.getAttribute("position").count * 4)
@@ -257,17 +373,18 @@ export class CommandCrew {
 	}
 
 	post(parent: THREE.Group, x: number, floor: number, z: number, yaw: number, duty: Duty, task: LoopPhase, patrol: readonly Stop[] = []): void {
-		const operator = this.operators[this.figures.length % this.operators.length]
 		// The editable post carries the entire patrol. Animation runs in its local space.
 		const post = new THREE.Group()
 		const number = this.figures.filter(f => f.duty === duty).length + 1
+		const operator = this.officers.length && duty === "watch" ? this.officers[(number - 1) % this.officers.length]
+			: this.operators[this.figures.length % this.operators.length]
 		post.name = `crew-${duty}-${number}`
 		post.position.set(x, floor, z)
 		parent.add(post)
 		const person = new THREE.Group()
 		post.add(person)
 		person.rotation.y = yaw
-		const seated = duty === "console"
+		const seated = duty === "console" || (this.wardrobe === "flight" && duty !== "watch")
 		const legs: THREE.Mesh[] = []
 		if (seated) {
 			person.add(new THREE.Mesh(this.seatedLegs, this.material))
@@ -278,33 +395,44 @@ export class CommandCrew {
 			for (const side of [-1, 1]) {
 				const leg = new THREE.Mesh(this.standingLeg, this.material)
 				leg.position.set(side * 0.043, 0.201, 0)
+				if (this.wardrobe === "flight") leg.rotation.y = -side * 0.12
 				person.add(leg)
 				legs.push(leg)
 			}
 		}
 		const uniform = duty === "watch" ? this.watchUniform : duty === "chart" ? this.chartUniform : this.material
-		const torso = new THREE.Mesh(operator.fitted ? this.jackets.fitted : this.jackets.straight, uniform)
+		const torso = new THREE.Mesh(operator.coat ?? (operator.fitted ? this.jackets.fitted : this.jackets.straight), uniform)
 		torso.position.y = seated ? 0.264 : 0.202
 		person.add(torso)
 		const head = new THREE.Mesh(operator.head, this.material)
 		head.position.y = 0.185
+		if (operator.officer === "deputy") {
+			// Same helmet size, shorter reach over the aft keyboard.
+			person.scale.setScalar(0.85)
+			head.scale.setScalar(1.14)
+		}
 		const left = new THREE.Mesh(operator.sleeve, this.material)
 		const right = new THREE.Mesh(operator.sleeve, this.material)
+		if (this.wardrobe === "flight") right.scale.x = -1
 		const shoulder = operator.fitted ? 0.072 : 0.082
 		left.position.set(-shoulder, 0.147, 0)
 		right.position.set(shoulder, 0.147, 0)
 		if (seated) {
 			torso.rotation.x = -0.18
 			head.rotation.x = 0.10
-			left.rotation.x = right.rotation.x = seatedArmPitch
+			left.rotation.x = right.rotation.x = duty === "chart" ? helmArmPitch : seatedArmPitch
 		} else {
-			head.rotation.x = duty === "chart" ? -0.18 : 0
+			head.rotation.x = operator.officer === "lead" ? -0.20 : operator.officer ? -0.09 : duty === "chart" ? -0.18 : 0
 			left.rotation.x = right.rotation.x = duty === "watch" ? -0.42 : 0.28
+			if (operator.coat) {
+				left.rotation.z = -0.17
+				right.rotation.z = 0.17
+			}
 		}
 		torso.add(head, left, right)
 		const route: Stop[] = [[0, 0], ...patrol.map(([px, pz]): Stop => [px - x, pz - z])]
 		this.figures.push({
-			duty, task, post, person, torso, head, left, right, legs, yaw, route, stop: 0, direction: 0,
+			duty, task, officer: operator.officer, post, person, torso, head, left, right, legs, yaw, route, stop: 0, direction: 0,
 			activity: duty === "watch" ? "observe" : "operate", pose: duty === "watch" ? "observe" : "operate", remaining: between(0.6, 3.7),
 			clock: between(0, 20), tempo: between(0.85, 1.2), stride: 0, pace: 0,
 		})
@@ -408,13 +536,14 @@ export class CommandCrew {
 			const speed = f.direction ? (dt > 0 ? this.walk(f, dt) : f.pace * 0.6) : 0
 			f.pace += (speed / 0.6 - f.pace) * blend
 			f.clock += dt * f.tempo
-			const t = f.clock, seated = f.duty === "console"
+			const t = f.clock, seated = !f.legs.length
 			const atControls = !f.direction && f.stop === 0 && Math.abs(angleDifference(f.yaw, f.person.rotation.y)) < 0.45
 			const duty = alert ? "report" : order !== "auto" ? order : called && f.duty === "watch" ? "report" : called ? "operate" : f.activity
 			const activity = !atControls && (called || duty === "operate") ? "observe" : duty
 			f.pose = f.direction ? "walking" : activity
 			const peer = f.partner?.partner === f ? f.partner : undefined
-			let look = Math.sin(t * 0.72) * (activity === "observe" ? 0.60 : 0.12)
+			const glance = activity !== "observe" ? 0.12 : f.officer ? 0.18 : 0.60
+			let look = Math.sin(t * 0.72) * glance
 			let facing = f.yaw
 			if (peer) {
 				const dx = peer.post.position.x - f.post.position.x, dz = peer.post.position.z - f.post.position.z
@@ -429,15 +558,19 @@ export class CommandCrew {
 			}
 			const working = activity === "operate", speaking = activity === "report"
 			const nod = Math.sin(t * (activity === "listen" ? 2.8 : 1.25))
-			const workingArms = seated ? seatedArmPitch : 0.28
-			const reach = seated ? (called ? 0.032 : 0.025) : (called ? 0.36 : 0.20)
-			const restingArms = seated ? 0.30 : -0.42
+			const helm = seated && f.duty === "chart"
+			const panelReach = f.officer === "deputy" ? 1 : 0.72
+			const workingArms = helm ? helmArmPitch : seated ? seatedArmPitch : f.officer ? panelReach : 0.28
+			const reach = seated || f.officer ? (called ? 0.032 : 0.025) : (called ? 0.36 : 0.20)
+			const restingArms = helm ? 0.49 : seated ? 0.30 : f.officer ? panelReach - 0.09 : -0.42
 			const swing = Math.sin(f.stride) * f.pace
 			const rest = 1 - Math.min(1, f.pace)
 			f.head.rotation.y += (look * rest - f.head.rotation.y) * blend
-			const pitch = working && seated ? 0.10 : working && f.duty === "chart" ? -0.21 : f.duty === "service" ? 0.11 : 0
+			let pitch = working && seated ? 0.10 : working && f.duty === "chart" ? -0.21 : f.duty === "service" ? 0.11 : 0
+			if (f.officer) pitch = (f.officer === "deputy" ? -0.08 : -0.11) + (working ? 0.10 : 0)
 			f.head.rotation.x += ((pitch + nod * 0.065) * rest - f.head.rotation.x) * blend
-			f.torso.rotation.x += ((working ? -0.18 : -0.035) * rest - f.torso.rotation.x) * blend
+			const lean = working ? -0.18 : f.officer === "lead" ? -0.14 : -0.035
+			f.torso.rotation.x += (lean * rest - f.torso.rotation.x) * blend
 			f.torso.rotation.y += (look * 0.18 * rest - f.torso.rotation.y) * blend
 			const left = (working ? workingArms + Math.sin(t * 4.3) * reach : restingArms) * rest + swing * 0.47
 			const right = (speaking ? 0.74 + nod * 0.21 : working ? workingArms + Math.sin(t * 5.4) * reach : restingArms) * rest - swing * 0.47
@@ -458,7 +591,7 @@ export class CommandCrew {
 	}
 
 	dispose(): void {
-		for (const operator of this.operators) { operator.head.dispose(); operator.sleeve.dispose() }
+		for (const operator of [...this.operators, ...this.officers]) { operator.head.dispose(); operator.sleeve.dispose(); operator.coat?.dispose() }
 		for (const geometry of [this.jackets.fitted, this.jackets.straight, this.standingLeg, this.seatedLegs, this.footprint]) geometry.dispose()
 		this.material.dispose()
 		this.watchUniform.dispose()

@@ -41,7 +41,7 @@ html, body {
 	--cut: 12px;
 	position: relative;
 	isolation: isolate;
-	width: min(100%, 32rem);
+	width: min(100%, 38rem);
 	color: var(--ink);
 	background: linear-gradient(110deg, rgb(11 18 19 / 85%), rgb(10 17 20 / 71%));
 	border: 1px solid var(--grid);
@@ -103,6 +103,41 @@ html, body {
 	font: 850 17px/.95 var(--condensed);
 	letter-spacing: .045em;
 }
+.scene-selector {
+	display: flex;
+	flex: none;
+	gap: 2px;
+	padding: 0;
+	margin: 0;
+	border: none;
+}
+.scene-selector button {
+	min-height: 30px;
+	position: relative;
+	padding: 0 7px;
+	color: var(--muted);
+	background: none;
+	border: none;
+	font: 700 11px var(--condensed);
+	letter-spacing: .09em;
+	text-transform: uppercase;
+}
+.scene-selector button::before {
+	content: "";
+	position: absolute;
+	inset: 5px 0;
+	transform: skew(-13deg);
+	border: 1px solid var(--grid);
+}
+.scene-selector button[aria-pressed="true"] { color: var(--phosphor); }
+.scene-selector button[aria-pressed="true"]::before {
+	background: rgb(138 245 204 / 10%);
+	border-color: currentColor;
+	border-bottom-width: 2px;
+}
+.scene-selector button:enabled:hover { color: white; }
+#terminal[data-scene="wunder"] .command-head { background: rgb(12 28 36 / 68%); }
+#terminal[data-scene="wunder"] .command-shell { background: linear-gradient(110deg, rgb(9 21 30 / 89%), rgb(12 24 32 / 76%)); }
 .command-mark {
 	display: inline-block;
 	width: 15px;
@@ -307,7 +342,11 @@ html, body {
 .command-choice:disabled .choice-number { color: inherit; border-color: var(--grid); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
+#terminal[data-signal="ready"] .command-reading { white-space: normal; text-align: right; line-height: 1.2; text-wrap: balance; }
 @media (max-width: 600px) {
+	.scene-selector button { min-height: 44px; padding-inline: 6px; }
+	.scene-selector button::before { inset-block: 10px; }
+	#terminal:is([data-signal="running"], [data-signal="boot"]) .scene-selector { display: none; }
 	#terminal { --edge: 10px; }
 	.command-prompt { min-height: 44px; }
 	.command-prompt::before { inset-block: 9px; }
@@ -321,11 +360,99 @@ html, body {
 	.command-choices summary { align-content: center; }
 }
 @media (max-width: 420px) {
-	#terminal[data-signal="running"] .command-head { gap: 6px; }
-	#terminal[data-signal="running"] .command-mark,
+	.command-head { gap: 6px; }
+	.command-mark,
 	#terminal[data-signal="running"] .command-meter::before { display: none; }
-	#terminal[data-signal="running"] .command-state { letter-spacing: .035em; }
+	.command-state { letter-spacing: .035em; }
+	.scene-selector button { padding-inline: 5px; }
 	.command-stop, .command-unqueue { padding-inline: 4px; }
+}
+@media (max-width: 540px) {
+	#terminal:is([data-signal="ready"], [data-signal="error"]) .command-head { flex-wrap: wrap; gap: 0 7px; }
+	#terminal:is([data-signal="ready"], [data-signal="error"]) .scene-selector { margin-left: auto; gap: 5px; }
+	#terminal:is([data-signal="ready"], [data-signal="error"]) .command-rule { display: none; }
+	#terminal:is([data-signal="ready"], [data-signal="error"]) .command-state { flex-basis: 100%; margin: -2px 0 6px; }
+}
+@media (max-width: 389px) {
+	.scene-selector button { letter-spacing: .025em; padding-inline: 4px; }
+	.command-prompt { padding-inline: 5px 10px; }
+	.command-title { font-size: 14px; }
+}
+
+/* Communications uses the office's printed forms and directional signage. */
+#terminal:is([data-scene="control"], [data-scene="resonant"]) {
+	--ink: #f8f7f1;
+	--muted: #b8b7b5;
+	--phosphor: #f1f0eb;
+	--amber: #ff6a5f;
+	--fault: #ff847d;
+	--grid: rgb(225 227 228 / 22%);
+	--condensed: "Helvetica Neue", Arial, sans-serif;
+	--mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+	.command-shell {
+		border: 0;
+		clip-path: none;
+		background: rgb(12 12 15 / 91%);
+		box-shadow: 0 9px 28px #06050938;
+	}
+	.command-shell::before, .command-rule, .scene-selector button::before { display: none; }
+	.command-head {
+		background: transparent;
+		padding: 0 12px 0 0;
+		gap: 6px;
+	}
+	.command-prompt {
+		color: #111217;
+		align-self: stretch;
+		padding: 0 10px;
+		background: #f4f3ee;
+		gap: 5px;
+	}
+	.command-prompt::before { content: none; }
+	.command-prompt:enabled:hover { background: #dad9d8; }
+	.command-title { font: 900 17px/.95 var(--condensed); letter-spacing: -.04em; }
+	.command-mark { background: currentColor; clip-path: polygon(0 0,100% 0,50% 100%); }
+	.command-state { margin-left: auto; font: 500 10px/1.2 var(--mono); letter-spacing: .012em; }
+	.command-state::before { background: #ef3b33; border: 0; }
+	.command-reading { text-align: left; }
+	.command-line { padding: 0 3px 0 17px; min-height: 47px; border-left: 4px solid #ec3b32; }
+	.input-glyph { display: none; }
+	.command-input { text-shadow: none; font: 500 16px/1.25 var(--condensed); }
+	.command-input::placeholder { color: #e0e0dc; }
+	.command-submit { border: 0; color: var(--ink); }
+	.command-submit:disabled { color: var(--muted); }
+	.command-submit:enabled { background: #ca2723; }
+	.command-output { background: #0b0b0ed9; scrollbar-color: #858282 transparent; }
+	.command-projects { color: #d6d4cf; }
+	.command-projects strong, .command-echo { font: 700 15px/1.4 var(--condensed); }
+	.command-projects small { font: 11px var(--mono); }
+	.command-tool { color: #cbc9c3; border-color: #ec3b32; background: none; }
+	.command-choice, .choice-number { background: transparent; border-color: #838282; }
+	.command-choice:enabled:hover { background: var(--ink); color: #101011; }
+	.scene-selector button {
+		font: 700 10px var(--condensed);
+		letter-spacing: .045em;
+		padding-inline: 7px;
+	}
+	.scene-selector button[aria-pressed="true"] { color: white; box-shadow: inset 0 -3px #ef3b33; }
+	@media (max-width: 540px) {
+		.command-state { padding-left: 11px; margin: 6px auto; }
+		.scene-selector button { padding-inline: 4px; }
+	}
+	@media (max-width: 389px) {
+		.command-prompt { padding-inline: 6px; }
+		.scene-selector button { font-size: 9px; padding-inline: 3px; }
+	}
+}
+#terminal[data-scene="resonant"] {
+	--amber: #ffcb54;
+	--grid: rgb(255 214 117 / 32%);
+	.command-prompt { background: #ffca49; }
+	.command-line { border-left-color: var(--amber); }
+	.command-shell { background: rgb(20 18 14 / 91%); }
+	.command-state::before, .command-submit:enabled { background: var(--amber); color: #14100a; }
+	.command-tool { border-color: var(--amber); }
+	.scene-selector button[aria-pressed="true"] { color: var(--amber); box-shadow: inset 0 -3px var(--amber); }
 }
 @media (max-height: 450px) {
 	#terminal { bottom: max(5px, env(safe-area-inset-bottom)); }

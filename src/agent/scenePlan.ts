@@ -9,9 +9,31 @@ const labels: Record<string, string[]> = {
 	"bridge": ["舰桥"], "chart-table": ["图桌", "战术桌"], "command-tower": ["指挥塔"],
 	"bridge-lift": ["舰桥电梯", "电梯"], "terminal": ["终端大屏"],
 	"magi-01": ["一号机", "1号机"], "magi-02": ["二号机", "2号机"], "magi-03": ["三号机", "3号机"],
+	"pod-1": ["舰长席", "舰长座椅", "captain's seat", "captain seat", "captain's chair"],
+	"pod-2": ["副舰长席", "副舰长座椅", "副长席", "副官席", "deputy's seat", "first officer's seat", "deputy seat"],
+	"pod-9": ["舵手席", "操舵席", "驾驶席", "helm seat", "helmsman's seat", "pilot seat"],
+	checkpoint: ["检查站", "联邦检查站", "检查点", "fbc checkpoint"],
+	relay: ["现场终端", "中继站", "field terminal", "field relay"],
+	skyline: ["天际线", "倒悬天际线", "楼群", "倒悬的楼群", "倒悬的建筑", "inverted skyline"],
+	avenue: ["街道", "大道", "street"], cab: ["出租车", "黄色出租车", "taxi", "yellow cab"],
+	signal: ["共振信号", "异常光柱", "光柱", "resonance signal", "light beam"],
+	debris: ["碎片", "残骸", "漂浮物", "rubble"],
+	hotline: ["红色电话机", "红色电话", "红色的电话机", "红色的电话", "红电话", "电话机", "电话", "热线", "热线电话", "红色热线电话", "red telephone", "red phone", "red hotline", "telephone", "phone"],
+	switchboard: ["总机", "电话总机", "交换机", "接线台", "通信控制台", "通讯控制台", "switch board", "telephone exchange"],
+	tubes: ["气动管道", "气动管", "传输管道", "气动邮管", "邮管", "pneumatic tubes", "mail tubes"],
+	archive: ["档案柜", "档案架", "档案", "archives", "filing cabinets", "filing cabinet"],
 	grid: ["网格投影", "全息网格", "坐标网格", "网格"], heat: ["热力图", "等高线"],
 	traffic: ["流量图"], diamond: ["菱形网格"], camera: ["相机", "镜头", "摄像机"],
 	room: ["雾气", "雾效", "fog"],
+}
+for (const [i, numeral] of ["一", "二", "三", "四", "五", "六", "七", "八", "九"].entries()) {
+	const n = i + 1
+	const aliases = labels["pod-" + n] ??= []
+	// The two-digit stencils on the seat backs share the pod's numeric ID.
+	for (const number of [String(n), "0" + n]) {
+		aliases.push("seat " + number, "station " + number, "操作席" + number, number + "号操作席", number + "号座舱")
+	}
+	aliases.push(numeral + "号操作席", numeral + "号座舱", "pod 0" + n, "pod-0" + n)
 }
 const shapes: Record<string, string[]> = {
 	box: ["cube", "立方体", "方块", "正方体"], sphere: ["ball", "球体", "圆球", "小球"],
@@ -49,7 +71,7 @@ export const relations = {
 	remove: ["delete object / remove object", "移除物体 / 删除物体 / 删掉物体"],
 	change: ["move object / rotate object by 1 / turn object red / change object color / add a shape / create a shape above object / set object intensity to 1 / scale object by 1", "移动物体 / 旋转物体 / 设置物体的强度 / 把物体改成红色 / 物体放大1倍 / 把物体的不透明度调到1% / 添加一个方块 / 在物体上方放一个形状 / 在物体上方1米创建一个形状"],
 	keep: ["don't move object / do not change object to red / don't add a shape / do not hide object / don't rotate object / don't remove object", "不要改动物体 / 别移动物体 / 不要隐藏物体 / 不要把物体改成红色 / 不要旋转物体 / 不要创建形状 / 别动了"],
-	other: ["call the object / take me to the object / show me the object / email you about object / open object", "呼叫物体 / 带我去物体 / 看看物体 / 去物体 / 打开物体 / 叫物体 / 介绍物体上的人"],
+	other: ["object / object view / switch to the object / call the object / take me to the object / show me the object / look up at the object / look down the object / look along the object / email you about object / open object", "物体 / 物体视角 / 切到物体 / 镜头切到物体 / 切换到物体 / 呼叫物体 / 带我去物体 / 看看物体 / 去物体 / 打开物体 / 叫物体 / 介绍物体上的人"],
 }
 
 type Select = (text: string, samples: Record<string, string[]>) => Promise<string>
@@ -120,7 +142,10 @@ export async function planEdit(prompt: string, nodes: SceneNode[], last: string 
 	const numbers = (text.replace(/#[a-f0-9]{6}/g, "").match(/[-+]?(?:\d*\.)?\d+/g) ?? []).map(Number)
 	const n = numbers[0]
 	const triplet = numbers.length === 3 ? numbers as Vec3 : undefined
-	const word = async (prefix: string, tokens: string[]) => decode("Planning scene edit", prefix + text.slice(0, 260) + " =>", tokens)
+	// Keep the coordinate payload out of the model's property decision.
+	// A sign or an extra decimal place must not change "move" into "aim".
+	const intent = triplet ? text.replace(/[-+]?(?:\d*\.)?\d+/g, "1").replace(/1\s*[,，]\s*1\s*[,，]\s*1/, "2, 3, 1") : text
+	const word = async (prefix: string, tokens: string[]) => decode("Planning scene edit", prefix + intent.slice(0, 260) + " =>", tokens)
 	// A general room report includes the lift, lighting and crew. The root
 	// object's editable fields describe only the atmosphere.
 	if (subject?.literal === "room" && !color && !numbers.length && !shape) return

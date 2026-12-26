@@ -1,6 +1,6 @@
 import { PORTFOLIO_TARGETS } from "../config/identity"
-import { CREW_GROUPS, CREW_TASKS, LIGHTING_MODES, PROJECTION_LAYERS, type SceneAction } from "../engine/CommandStage"
-import { COMMAND_VIEW_IDS } from "../engine/commandViews"
+import { CREW_GROUPS, CREW_TASKS, LIGHTING_MODES, PROJECTION_LAYERS, SCENES, type SceneAction, type SceneLocation } from "../engine/CommandStage"
+import { VIEW_IDS, nextScene } from "../engine/commandViews"
 import type { PortfolioContext, PortfolioRequest } from "../sandbox/BrowserSandbox"
 
 export type Operation =
@@ -79,16 +79,17 @@ function portfolioOptions(portfolio: PortfolioContext, zh: boolean) {
 	return options
 }
 
-const groups = [
+const crewGroups = (field: boolean) => [
 	["all", "everyone", "全员"],
-	["watch", "the officers on watch", "值班指挥官"],
-	["chart", "the chart table team", "舰桥图桌小组"],
-	["service", "the maintenance technicians", "维修技术员"],
+	["watch", field ? "the checkpoint guards" : "the officers on watch", field ? "警戒员" : "值班指挥官"],
+	["chart", field ? "the survey team" : "the chart table team", field ? "测绘员" : "舰桥图桌小组"],
+	["service", field ? "the patrol" : "the maintenance technicians", field ? "巡逻员" : "维修技术员"],
 	["console", "the operators", "操作员"],
 ] as const
 
 export async function nextPlaygroundAction(
 	guide: string, portfolio: PortfolioContext, prompt: string, infer: Infer, selected?: string, pending?: Option[],
+	location: SceneLocation = "nerv",
 ): Promise<Operation> {
 	const zh = /\p{Script=Han}/u.test(prompt)
 	const menu = skillOptions(guide, zh)
@@ -96,8 +97,8 @@ export async function nextPlaygroundAction(
 	const current = portfolio.selected
 	const clarify = (text: string, options: Option[]): Operation => ({ kind: "clarify", text, options })
 	const help = zh
-		? "我可以带你参观指挥室、控制灯光，或介绍我的作品和经历。试试「带我去舰桥」或「看看你的项目」。"
-		: "I can show you the room, change the lights or walk you through my work. Try “Take me to the bridge” or “Show me your projects”."
+		? "试试「带我去曼哈顿」「带我去太古屋」「切换到奇迹号」「回到指挥室」或「看看你的项目」。你也可以让我调整镜头、灯光和显示器。"
+		: "Try “Take me to Manhattan”, “Take me to the Oldest House”, “Board the Wunder”, “Back to NERV” or “Show me your projects”. I can also adjust the camera, lights and displays."
 	const unknown = zh ? "我没能确定这条请求要做什么。" : "I couldn’t identify an action for that request. "
 	const options = [...menu, ...targets]
 	if (!pending && portfolio.projects.length) {
@@ -148,6 +149,11 @@ export async function nextPlaygroundAction(
 			return { kind: "read", request: { command: tool } }
 		case "list": case "undo": return { kind: "scene", action: { type: "edit", edit: { op: tool } } }
 		case "inspect": case "lift": return { kind: "scene", action: { type: tool } }
+		case "switch": {
+			const target = argument === "toggle" ? nextScene(location) : SCENES.find(id => id === argument)
+			if (target) return { kind: "scene", action: { type: "switch", location: target } }
+			return { kind: "reply", text: unknown + help }
+		}
 		case "orbit": {
 			const degrees = Number(prompt.match(/\d+(?:\.\d+)?/)?.[0] ?? 30)
 			return { kind: "scene", action: { type: "orbit", degrees: argument === "left" ? -degrees : degrees } }
@@ -159,7 +165,8 @@ export async function nextPlaygroundAction(
 			return { kind: "scene", action: { type: "zoom", factor: argument === "out" ? 1 / factor : factor } }
 		}
 		case "view":
-			if (argument === "reset" || argument === "next" || COMMAND_VIEW_IDS.includes(argument)) return { kind: "scene", action: { type: "view", id: argument } }
+			if (argument === "reset" || argument === "next" || SCENES.some(id => VIEW_IDS[id].includes(argument)))
+				return { kind: "scene", action: { type: "view", id: argument } }
 			return { kind: "reply", text: unknown + help }
 		case "lighting": {
 			const mode = LIGHTING_MODES.find(mode => mode === argument)
@@ -172,11 +179,16 @@ export async function nextPlaygroundAction(
 			return clarify(zh ? "显示哪一层投影？" : "Which layer should I show?", menu.filter(item => item.id.startsWith("projection:")))
 		}
 		case "crew": {
+			if (location === "control") {
+				return { kind: "reply", text: zh ? "通信中心没有可调度的人员。可以在曼哈顿检查站、NERV 或奇迹号分配任务。"
+					: "No crew are on duty in Communications. You can assign tasks at the Manhattan checkpoint, at NERV or aboard the Wunder." }
+			}
 			const task = CREW_TASKS.find(task => task === argument)
 			if (!task) return clarify(zh ? "安排什么任务？" : "What should the crew do?", menu.filter(item => item.id.startsWith("crew:")))
-			const teams = groups.map(([id, en, cn]) => {
+			const teams = crewGroups(location === "resonant").map(([id, en, cn]) => {
 				const examples = zh ? ["让" + cn + "报告", "让" + cn + "汇报", "让" + cn + "工作", cn] : ["have " + en + " report", "ask " + en + " to work", en]
-				if (id === "all") examples.push(...(zh ? ["让大家汇报", "让所有人工作", "让全员回到工作岗位"] : ["have the crew report", "put the crew to work"]))
+				if (id === "all") examples.push(...(zh ? ["让大家汇报", "让全体人员报告情况", "让所有人工作", "让全员回到工作岗位", "让大家站岗", "恢复自动值班"]
+					: ["have the crew report", "put the crew to work", "put everyone on watch", "resume normal duties"]))
 				return { id: "crew:" + task + ":" + id, title: zh ? cn : en, examples }
 			})
 			const team = group ?? (await infer("Choose crew group", teams)).text.split(":")[2]

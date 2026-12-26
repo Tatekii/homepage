@@ -1,7 +1,7 @@
 import * as THREE from "three"
 
 /** The cabinet rim holds the glass at its perimeter; only the face bows into the room. */
-export function createTerminalGlass(width: number, height: number, signal: THREE.Texture) {
+export function createTerminalGlass(width: number, height: number, signal: THREE.Texture, amber = false) {
 	const face = new THREE.PlaneGeometry(width, height, 32, 16)
 	const points = face.attributes.position
 	for (let i = 0; i < points.count; i++) {
@@ -12,6 +12,7 @@ export function createTerminalGlass(width: number, height: number, signal: THREE
 
 	const material = new THREE.ShaderMaterial({
 		fog: true, toneMapped: false,
+		defines: amber ? { AMBER_CRT: 1 } : {},
 		uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog), signal: { value: signal } },
 		vertexShader: `
 			varying vec2 glassUv;
@@ -62,6 +63,9 @@ export function createTerminalGlass(width: number, height: number, signal: THREE
 				float aperture = 1.0 - smoothstep(-feather, feather, edge);
 				float falloff = 1.0 - 0.22 * dot(p * p, p * p);
 				vec3 light = (0.86 * beam * scan * triad + 0.14 * halo) * falloff * aperture;
+				#ifdef AMBER_CRT
+					light = vec3(1.8, .61, .105) * dot(light, vec3(.30, .60, .10));
+				#endif
 
 				// Approximate the two luminous gallery bands in the coating. Their image
 				// slides over the curved face as the eye moves, independent of the text.

@@ -193,7 +193,7 @@ export class SequenceStage implements CommandStage {
 	}
 
 	public getSceneSnapshot(): SceneSnapshot {
-		return { renderer: "2d", view: "instruments", camera: null, lift: null, cabin: null, projection: this.projection, lighting: null, crew: [] }
+		return { location: "nerv", renderer: "2d", view: "instruments", camera: null, lift: null, cabin: null, projection: this.projection, lighting: null, crew: [] }
 	}
 
 	public executeScene(action: SceneAction): SceneResult {

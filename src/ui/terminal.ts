@@ -1,4 +1,5 @@
 import { MODEL_DTYPE, MODEL_LOADING_MESSAGE } from "../config/localModel"
+import type { SceneLocation } from "../engine/CommandStage"
 
 const firstQuestion = "Try “show me your projects”"
 type Signal = "boot" | "ready" | "running" | "error"
@@ -17,6 +18,7 @@ export class CommandTerminal {
 	private readonly output: HTMLElement
 	private readonly input: HTMLInputElement
 	private readonly prompt: HTMLButtonElement
+	private readonly scenes: HTMLFieldSetElement
 	private readonly submit: HTMLButtonElement
 	private readonly stop: HTMLButtonElement
 	private readonly unqueue: HTMLButtonElement
@@ -47,6 +49,12 @@ export class CommandTerminal {
 					<button class="command-prompt" type="button" aria-label="Show conversation history" title="Show conversation history" aria-controls="command-output" aria-expanded="false" disabled>
 						<span class="command-mark" aria-hidden="true"></span><span class="command-title" aria-hidden="true">MAGI</span><span class="history-tab" aria-hidden="true"></span>
 					</button>
+					<fieldset class="scene-selector" aria-label="Switch scene" hidden disabled>
+						<button type="button" value="nerv" title="Tactical command room" aria-pressed="false">NERV</button>
+						<button type="button" value="wunder" title="AAA Wunder battle bridge" aria-pressed="false">Wunder</button>
+						<button type="button" value="control" title="Oldest House · Communications Department" aria-pressed="false">Control</button>
+						<button type="button" value="resonant" title="Control Resonant · Manhattan" aria-pressed="false">Resonant</button>
+					</fieldset>
 					<span class="command-rule" aria-hidden="true"></span>
 					<span class="command-state"><span class="command-reading" role="status">${this.signalLabel}</span></span><span class="command-meter" role="progressbar" aria-label="Current operation progress" aria-valuemin="0" aria-valuemax="100" hidden></span>
 					<span class="command-elapsed" aria-hidden="true" hidden></span>
@@ -77,6 +85,13 @@ export class CommandTerminal {
 		this.status = root.querySelector<HTMLElement>(".command-reading")!
 		this.meter = root.querySelector<HTMLElement>(".command-meter")!
 		const options = { signal: this.listeners.signal }
+		this.scenes = root.querySelector<HTMLFieldSetElement>(".scene-selector")!
+		this.scenes.addEventListener("click", event => {
+			const button = event.target
+			if (!(button instanceof HTMLButtonElement) || button.getAttribute("aria-pressed") === "true") return
+			if (this.output.hidden) this.dismissed = true
+			execute("/scene " + button.value)
+		}, options)
 		this.retry.addEventListener("click", retryStartup, options)
 		this.stop.addEventListener("click", () => {
 			execute("/stop")
@@ -158,6 +173,7 @@ export class CommandTerminal {
 	}
 
 	beginTurn(): void {
+		this.scenes.disabled = true
 		const started = performance.now()
 		const tick = () => { this.elapsed.textContent = ((performance.now() - started) / 1000).toFixed(1) + " s" }
 		tick()
@@ -170,6 +186,7 @@ export class CommandTerminal {
 	}
 
 	endTurn(continueWithDraft = false): void {
+		this.scenes.disabled = this.input.disabled
 		window.clearInterval(this.timer)
 		this.timer = undefined
 		this.stop.hidden = this.elapsed.hidden = true
@@ -369,11 +386,22 @@ export class CommandTerminal {
 		}
 	}
 
+	setScene(location: SceneLocation | null) {
+		if (this.root.dataset.scene === (location ?? "2d")) return
+		this.root.dataset.scene = location ?? "2d"
+		this.prompt.querySelector(".command-title")!.textContent = location === "control" || location === "resonant" ? "FBC" : "MAGI"
+		this.scenes.hidden = !location
+		for (const button of this.scenes.querySelectorAll("button")) {
+			button.setAttribute("aria-pressed", String(button.value === location))
+		}
+	}
+
 	setStartup(message: string | null, canRetry = false): void {
 		const locked = message !== null
 		if (this.input.disabled !== locked) {
 			this.screen = undefined
 			this.input.disabled = locked
+			this.scenes.disabled = locked || this.timer !== undefined
 			this.input.hidden = locked
 			this.output.inert = locked
 			this.prompt.disabled = locked || !this.output.childElementCount

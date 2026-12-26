@@ -5,13 +5,14 @@ import { SequenceStage } from "../engine/SequenceStage"
 import type { TerminalScreen } from "../ui/terminal"
 import type { SceneFeed, SceneNotice, SceneRequest } from "./SceneHost"
 
-type Start = { trace: TraceSnapshot; screen: TerminalScreen; view: string | null }
+type Start = { trace: TraceSnapshot; screen: TerminalScreen; view: string | null; scene: string | null }
 
 function connect(event: MessageEvent<Start>) {
 	if (event.source !== window.parent || !event.ports[0]) return
 	window.removeEventListener("message", connect)
 	const port = event.ports[0]
 	const container = document.body
+	if (event.data.scene) container.dataset.scene = event.data.scene
 	if (event.data.view) container.dataset.view = event.data.view
 	let { trace, screen } = event.data
 	let dirty = true
@@ -40,6 +41,7 @@ function connect(event: MessageEvent<Start>) {
 			stage = software ? new SequenceStage(container, simulator, callbacks) : new Magi3DScene(container, simulator, callbacks)
 			stage.start()
 		} catch (err) {
+			console.error("Unable to initialize the command room", err)
 			if (software) throw err
 			stage?.dispose()
 			return start(true)

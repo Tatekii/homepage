@@ -23,9 +23,11 @@ export class SceneGraph {
 	private readonly nodes = new Map<string, THREE.Object3D>()
 	private readonly created = new Set<THREE.Mesh>()
 	private readonly materials = new Set<THREE.Material>()
+	private readonly extent: number
 	private readonly history: Array<() => string> = []
 
 	constructor(private scene: THREE.Scene, private camera: THREE.PerspectiveCamera, private orbit: OrbitControls, private ramp?: THREE.Texture) {
+		this.extent = scene.userData.extent ?? 90
 		this.nodes.set("camera", camera)
 		this.nodes.set("room", scene)
 		scene.traverse(node => {
@@ -81,7 +83,7 @@ export class SceneGraph {
 		if (!Object.hasOwn(this.describe("", obj).fields, field)) throw new Error("This object does not expose " + field + ".")
 		switch (field) {
 			case "position": case "target": {
-				const point = new THREE.Vector3(...vector(value, -90, 90))
+				const point = new THREE.Vector3(...vector(value, -this.extent, this.extent))
 				if (obj === this.camera && point.distanceTo(field === "target" ? obj.position : this.orbit.target) < 0.1)
 					throw new Error("The camera cannot sit on its target.")
 				if (field === "target") this.orbit.target.copy(point)
@@ -128,11 +130,22 @@ export class SceneGraph {
 	}
 
 	private syncCamera() {
-		const distance = this.orbit.getDistance()
-		this.orbit.minDistance = Math.min(0.5, distance / 2)
-		this.orbit.maxDistance = Math.max(40, distance * 1.5)
+		// A target supplied by the agent must stay in the same pan range as a drag.
+		this.orbit.target.sub(this.orbit.cursor).clampLength(0, this.orbit.maxTargetRadius).add(this.orbit.cursor)
 		this.orbit.update()
 		this.camera.updateProjectionMatrix()
+		this.camera.updateMatrixWorld()
+	}
+
+	private cameraUndo() {
+		const eye = this.camera.position.clone(), target = this.orbit.target.clone(), fov = this.camera.fov
+		return () => {
+			this.camera.position.copy(eye)
+			this.orbit.target.copy(target)
+			this.camera.fov = fov
+			this.syncCamera()
+			return "Restored camera"
+		}
 	}
 
 	private remember(undo: () => string) {
@@ -173,7 +186,7 @@ export class SceneGraph {
 				if (!/^[a-z][a-z0-9-]{0,39}$/.test(edit.id) || this.nodes.has(edit.id)) throw new Error("Choose a unique object ID.")
 				if (this.created.size >= 32) throw new Error("Remove a created object before adding another.")
 				if (!validColor(edit.color)) throw new Error("Invalid color.")
-				const position = vector(edit.position, -90, 90)
+				const position = vector(edit.position, -this.extent, this.extent)
 				const size = bounded(edit.size, 0.01, 24)
 				const geometry = edit.shape === "box" ? new THREE.BoxGeometry(1, 1, 1)
 					: edit.shape === "sphere" ? new THREE.SphereGeometry(0.5, 32, 16)
@@ -197,24 +210,30 @@ export class SceneGraph {
 				const obj = this.find(edit.id)
 				const box = new THREE.Box3().setFromObject(obj)
 				if (box.isEmpty()) throw new Error("This object has no visible geometry.")
-				const eye = this.camera.position.clone(), target = this.orbit.target.clone()
-				const sphere = box.getBoundingSphere(new THREE.Sphere())
-				const distance = sphere.radius * 1.15 / Math.sin(radians(this.camera.getEffectiveFOV() / 2))
-				this.orbit.target.copy(sphere.center)
-				this.camera.position.subVectors(eye, target).setLength(distance).add(sphere.center)
+				const undo = this.cameraUndo()
+				const { center, radius } = box.getBoundingSphere(new THREE.Sphere())
+				const eye = this.camera.position
+				const direction = center.clone().sub(eye).setLength(this.orbit.getDistance())
+				this.orbit.target.copy(eye).add(direction)
 				this.syncCamera()
-				this.remember(() => {
-					this.camera.position.copy(eye)
-					this.orbit.target.copy(target)
-					this.syncCamera()
-					return "Restored camera"
-				})
-				return "Camera · " + edit.id + " · target " + format(sphere.center.toArray())
+				// Frame the object from the allowed pose, including any off-centre margin.
+				const { x, y, z } = center.clone().applyMatrix4(this.camera.matrixWorldInverse)
+				const span = Math.max((Math.abs(x) + radius) / this.camera.aspect, Math.abs(y) + radius)
+				this.camera.fov = degrees(2 * Math.atan2(1.15 * span * this.camera.zoom, -z))
+				this.syncCamera()
+				const ndc = center.project(this.camera)
+				if (z >= 0 || Math.max(Math.abs(ndc.x), Math.abs(ndc.y), Math.abs(ndc.z)) > 1) {
+					undo()
+					throw new Error("Outside this camera's range. Select a closer view with /view.")
+				}
+				this.remember(undo)
+				return "Camera · " + edit.id + " · target " + format(this.orbit.target.toArray())
 			}
 			case "set": case "add": case "multiply": {
 				const { id, field, op, value } = edit
 				const obj = this.find(id)
 				const previous = this.describe(id, obj).fields[field]
+				const restore = obj === this.camera ? this.cameraUndo() : undefined
 				const local = field === "position" && obj.parent ? obj.position.clone() : undefined
 				const hidden = obj.userData.hiddenByAgent
 				const transparent = field === "opacity" && obj instanceof THREE.Mesh ? obj.material.transparent : undefined
@@ -224,6 +243,7 @@ export class SceneGraph {
 					: combine(Number(previous), Number(value))
 				this.write(obj, field, next)
 				this.remember(() => {
+					if (restore) return restore()
 					if (local) obj.position.copy(local)
 					else this.write(obj, field, previous)
 					if (field === "visible") obj.userData.hiddenByAgent = hidden

@@ -9,6 +9,8 @@ export type CrewGroup = typeof CREW_GROUPS[number]
 export type CrewTask = typeof CREW_TASKS[number]
 export type ProjectionLayer = typeof PROJECTION_LAYERS[number]
 export type LightingMode = typeof LIGHTING_MODES[number]
+export const SCENES = ["nerv", "wunder", "control", "resonant"] as const
+export type SceneLocation = typeof SCENES[number]
 
 export interface CrewReading {
 	group: CrewGroup
@@ -21,6 +23,7 @@ export interface CrewReading {
 }
 
 export interface SceneSnapshot {
+	location: SceneLocation
 	nodes?: SceneNode[]
 	renderer: "3d" | "2d"
 	view: string
@@ -47,6 +50,7 @@ export type SceneEdit =
 	| { op: "set" | "add" | "multiply"; id: string; field: string; value: SceneValue }
 
 export type SceneAction =
+	| { type: "switch"; location: SceneLocation }
 	| { type: "edit"; edit: SceneEdit }
 	| { type: "inspect"; path?: string }
 	| { type: "lift" }

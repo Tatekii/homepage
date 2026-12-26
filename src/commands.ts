@@ -1,6 +1,7 @@
 import type { AgentSimulator, TraceSnapshot } from "./agent/AgentSimulator"
 import { MODEL_DTYPE, MODEL_ID, MODEL_LOADING_MESSAGE } from "./config/localModel"
-import type { ScenePort, SceneAction } from "./engine/CommandStage"
+import { nextScene, VIEW_IDS } from "./engine/commandViews"
+import { SCENES, type ScenePort, type SceneAction } from "./engine/CommandStage"
 import { isPortfolioActionAllowed, type PortfolioRequest, type PortfolioResult } from "./sandbox/BrowserSandbox"
 import { modelMeterFraction, type LocalModelStatus } from "./sandbox/LocalModelClient"
 import type { CommandTerminal } from "./ui/terminal"
@@ -18,6 +19,7 @@ const help = [
 	"/mail [subject | body]  Prepare an email to Siyn",
 	"/intro <project>       Draft an email about a listed project",
 	"/scan /trace /status   Inspect the sandbox, calls or runtime",
+	"/scene [name]          NERV / Wunder / Control / Resonant",
 	"/view <name> /lift     Change the camera or call the lift",
 	"/run <prompt>          Ask the agent",
 	"/stop /cancel /clear   Stop this request, start over or clear the screen",
@@ -32,6 +34,7 @@ const helpChinese = [
 	"/mail [主题 | 正文]      起草邮件",
 	"/intro <项目>            起草关于该项目的邮件",
 	"/scan /trace /status    检查沙箱、工具调用或运行状态",
+	"/scene [名称]           切换指挥室、奇迹号、太古屋与曼哈顿",
 	"/view <机位> /lift       切换镜头或呼叫舰桥电梯",
 	"/run <任务>              向助手提问",
 	"/stop /cancel /clear    停止本次请求、重新开始或清屏",
@@ -114,11 +117,18 @@ export class Commands {
 						.filter(Boolean).join("  ")).join("\n") : "No tool calls recorded yet.")
 				return
 			}
+			case "scene": {
+				const location = args ? SCENES.find(scene => scene === args.toLowerCase()) : nextScene(this.stage().getSceneSnapshot().location)
+				if (!location) { this.terminal.write("/scene " + SCENES.join(" | ")); return }
+				void this.turn(line, { scene: [{ type: "switch", location }] })
+				return
+			}
 			case "view": {
 				const name = args.toLowerCase()
 				const id = name === "bridge" ? "bridge-deck" : name === "vice" ? "vice-bay" : name
 				if (!id) {
-					this.terminal.write("3D views · hall / bridge / magi / vice / lift / gallery / layout / crew / reset")
+					const { location } = this.stage().getSceneSnapshot()
+					this.terminal.write(location.toUpperCase() + " · " + [...VIEW_IDS[location], "next", "reset"].join(" / "))
 				} else void this.turn(line, { scene: [{ type: "view", id }] })
 				return
 			}
@@ -178,7 +188,7 @@ export class Commands {
 		if (result.choices?.length) this.terminal.choose(result.choices, index => this.execute(String(index + 1)))
 		const request = result.request
 		if (!result.ok || !request) {
-			if (!result.choices?.length) this.terminal.suggest(/\p{Script=Han}/u.test(prompt) ? "接下来想做什么？" : "What would you like to do next?")
+			if (!result.choices?.length) this.terminal.suggest(/\p{Script=Han}/u.test(prompt) ? "接下来想做什么？" : "What would you like next?")
 			return
 		}
 

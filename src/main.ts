@@ -9,6 +9,8 @@ function bootstrap() {
 	const agent = new AgentSimulator()
 	agent.initializeRuntime()
 	const terminal = new CommandTerminal(terminalRoot, line => commands.execute(line), () => agent.initializeRuntime())
+	const initial = new URLSearchParams(location.search).get("scene")
+	if (initial === "control" || initial === "resonant") terminal.setScene(initial)
 	const scene = new SceneHost(viewport, agent, terminal)
 	const commands = new Commands(terminal, agent, () => scene)
 	scene.start(snap => commands.observe(snap))

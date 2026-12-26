@@ -31,9 +31,10 @@ export class SceneHost implements ScenePort {
 			<body style="margin:0;overflow:hidden;height:100vh;background:#050608">
 			<script nonce="${nonce}" src="${src}"></script>`
 		frame.addEventListener("load", () => {
-			const view = new URLSearchParams(location.search).get("view")
+			const params = new URLSearchParams(location.search)
+			const view = params.get("view"), scene = params.get("scene")
 			// A sandbox without allow-same-origin has a unique opaque origin.
-			frame.contentWindow?.postMessage({ view, trace: agent.getSnapshot(), screen: terminal.getScreen() }, "*", [this.channel.port2])
+			frame.contentWindow?.postMessage({ view, scene, trace: agent.getSnapshot(), screen: terminal.getScreen() }, "*", [this.channel.port2])
 		}, { once: true })
 		container.appendChild(frame)
 	}
@@ -41,7 +42,7 @@ export class SceneHost implements ScenePort {
 	start(observe: (snap: TraceSnapshot) => void) {
 		this.channel.port1.onmessage = ({ data }: MessageEvent<SceneNotice>) => {
 			if ("scene" in data) {
-				this.scene = data.scene
+				this.receive(data.scene)
 				observe(this.agent.getSnapshot())
 			} else if (data.focus === "/" || data.focus === "`") this.terminal.focus(data.focus === "/")
 		}
@@ -49,7 +50,9 @@ export class SceneHost implements ScenePort {
 		const tick = () => {
 			this.animation = requestAnimationFrame(tick)
 			const trace = this.agent.consumeDirty() || (this.scene && !lastScreen) ? this.agent.getSnapshot() : undefined
-			if (trace) observe(trace)
+			// Cached weights can finish before the iframe submits its first frame.
+			if (trace?.gate.armed && !this.scene) this.terminal.setStartup("Opening the room…")
+			else if (trace) observe(trace)
 			if (!this.scene) return
 			const screen = this.terminal.getScreen()
 			if (trace || screen !== lastScreen) {
@@ -58,6 +61,17 @@ export class SceneHost implements ScenePort {
 			}
 		}
 		tick()
+	}
+
+	private receive(scene: SceneSnapshot) {
+		if (this.scene && this.scene.location !== scene.location && scene.renderer === "3d") {
+			const url = new URL(location.href)
+			url.searchParams.set("scene", scene.location)
+			url.searchParams.delete("view")
+			history.replaceState(history.state, "", url)
+		}
+		this.scene = scene
+		this.terminal.setScene(scene.renderer === "3d" ? scene.location : null)
 	}
 
 	getSceneSnapshot(): SceneSnapshot {
@@ -83,7 +97,7 @@ export class SceneHost implements ScenePort {
 			port1.onmessage = ({ data }: MessageEvent<SceneResult>) => {
 				window.clearTimeout(timer)
 				port1.close()
-				this.scene = data.scene
+				this.receive(data.scene)
 				resolve(data)
 			}
 			this.channel.port1.postMessage({ action, expires: Date.now() + timeout } satisfies SceneRequest, [port2])

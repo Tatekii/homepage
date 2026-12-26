@@ -102,6 +102,14 @@ export function makeCommandFloorTexture(): THREE.CanvasTexture {
 	ctx.setLineDash([])
 	ctx.restore()
 
+	// Blend the floor into the backdrop beyond the outer galleries in plan view.
+	const backdrop = "#" + COL_BG.toString(16).padStart(6, "0")
+	const fade = ctx.createRadialGradient(512, 512, 350, 512, 512, 500)
+	fade.addColorStop(0, backdrop + "00")
+	fade.addColorStop(1, backdrop)
+	ctx.fillStyle = fade
+	ctx.fillRect(0, 0, 1024, 1024)
+
 	const tex = new THREE.CanvasTexture(c)
 	tex.colorSpace = THREE.SRGBColorSpace
 	tex.anisotropy = 4
@@ -1029,7 +1037,7 @@ export function buildCommandBasin(toonMap: THREE.DataTexture): THREE.Group {
 
 	const floor = new THREE.Mesh(
 		new THREE.PlaneGeometry(52, 52),
-		new THREE.MeshBasicMaterial({ map: makeCommandFloorTexture() }),
+		new THREE.MeshBasicMaterial({ map: makeCommandFloorTexture(), fog: false }),
 	)
 	floor.rotation.x = -Math.PI * 0.5
 	floor.name = "floor"
