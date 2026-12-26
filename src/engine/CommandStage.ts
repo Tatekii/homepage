@@ -21,19 +21,38 @@ export interface CrewReading {
 }
 
 export interface SceneSnapshot {
+	nodes?: SceneNode[]
 	renderer: "3d" | "2d"
 	view: string
 	camera: { eye: [number, number, number]; target: [number, number, number] } | null
 	lift: "idle" | "up" | "open" | "down" | null
 	cabin: { deckOffset: number; doorOpening: number } | null
-	projection: ProjectionLayer
+	projection: string
 	lighting: LightingMode | null
 	crew: CrewReading[]
 }
 
+export type Vec3 = [number, number, number]
+export type SceneValue = number | string | boolean | Vec3
+export type SceneNode = {
+	id: string
+	kind: string
+	fields: Record<string, SceneValue>
+	children: number
+}
+export type SceneEdit =
+	| { op: "list" | "undo" }
+	| { op: "read" | "focus" | "remove"; id: string }
+	| { op: "create"; shape: string; id: string; position: Vec3; color: string; size: number }
+	| { op: "set" | "add" | "multiply"; id: string; field: string; value: SceneValue }
+
 export type SceneAction =
-	| { type: "inspect" | "lift" }
+	| { type: "edit"; edit: SceneEdit }
+	| { type: "inspect"; path?: string }
+	| { type: "lift" }
 	| { type: "view"; id: string }
+	| { type: "orbit"; degrees: number }
+	| { type: "zoom"; factor: number }
 	| { type: "crew"; group: CrewGroup | "all"; task: CrewTask }
 	| { type: "projection"; layer: ProjectionLayer }
 	| { type: "lighting"; mode: LightingMode }
@@ -48,6 +67,13 @@ export interface StageCallbacks {
 	readTerminal?(): TerminalScreen
 	onTraceUpdate?(snapshot: TraceSnapshot): void
 	onContextLost?(): void
+}
+
+/** Only serializable observations and actions cross the scene boundary. */
+export interface ScenePort {
+	getSceneSnapshot(): SceneSnapshot
+	readScene(path?: string): Promise<SceneSnapshot | undefined>
+	executeScene(action: SceneAction): Promise<SceneResult>
 }
 
 export interface CommandStage {

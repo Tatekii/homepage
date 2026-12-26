@@ -32,6 +32,7 @@ export class LocalModelClient {
 	private worker: Worker | null = null
 	private readonly onStatus: (s: LocalModelStatus) => void
 	private readonly pending = new Map<string, (r: LocalModelGenResult) => void>()
+	private watchdog?: number
 	private reqSeq = 1
 
 	public status: LocalModelStatus = {
@@ -52,6 +53,7 @@ export class LocalModelClient {
 		if (this.worker) return this.worker
 		const w = new Worker(new URL("./LocalModelWorker.ts", import.meta.url), { type: "module" })
 		w.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+			if (this.worker !== w) return
 			const data = ev.data
 			if (data.type === "status") {
 				this.status = {
@@ -90,12 +92,14 @@ export class LocalModelClient {
 				this.onStatus({ ...this.status })
 			} else if (data.type === "inference" && typeof data.id === "string" && this.pending.has(data.id)
 				&& typeof data.generated === "number" && typeof data.limit === "number") {
+				this.watchInference()
 				this.status = { ...this.status, work: { generated: data.generated, limit: data.limit, ...(data.unit === "candidates" && { unit: "candidates" as const }) } }
 				this.onStatus(this.status)
 			} else if (data.type === "generated" && typeof data.id === "string") {
 				const cb = this.pending.get(data.id)
 				if (cb) {
 					this.pending.delete(data.id)
+					if (!this.pending.size) window.clearTimeout(this.watchdog)
 					this.status = { ...this.status, work: null }
 					this.onStatus(this.status)
 					cb({
@@ -113,6 +117,13 @@ export class LocalModelClient {
 		w.onerror = (err) => this.workerFailed(err.message || "Worker error")
 		this.worker = w
 		return w
+	}
+
+	// Restart a stalled worker through the existing Retry flow. Slow devices
+	// can take as long as needed while batches or tokens are still arriving.
+	private watchInference(): void {
+		window.clearTimeout(this.watchdog)
+		this.watchdog = window.setTimeout(() => this.workerFailed("Local inference stopped responding."), 30000)
 	}
 
 	private workerFailed(detail: string): void {
@@ -148,16 +159,17 @@ export class LocalModelClient {
 		return this.status.phase === "ready"
 	}
 
-	public chooseSkill(guide: string, query: SkillQuery, choices: readonly string[]): Promise<LocalModelGenResult> {
+	public chooseSkill(query: SkillQuery, choices: readonly string[]): Promise<LocalModelGenResult> {
 		if (!this.isReady()) this.load()
 		if (this.status.phase === "error") return Promise.resolve({ ok: false, text: this.status.detail, ms: 0, backend: "wasm" })
-		return this.request({ type: "select", systemPrompt: guide, query, choices })
+		return this.request({ type: "select", query, choices })
 	}
 
 	private request(message: Record<string, unknown>): Promise<LocalModelGenResult> {
 		const id = `gen-${this.reqSeq++}`
 		return new Promise(resolve => {
 			this.pending.set(id, resolve)
+			if (this.isReady()) this.watchInference()
 			this.post({ ...message, id })
 		})
 	}
@@ -172,6 +184,7 @@ export class LocalModelClient {
 	}
 
 	public cancelPending(): void {
+		window.clearTimeout(this.watchdog)
 		if (!this.pending.size) return
 		this.worker?.postMessage({ type: "cancel", ids: [...this.pending.keys()] })
 		for (const resolve of this.pending.values()) resolve({ ok: false, text: "Cancelled.", ms: 0, backend: this.status.backend ?? "wasm" })
@@ -181,6 +194,7 @@ export class LocalModelClient {
 	}
 
 	public dispose(): void {
+		window.clearTimeout(this.watchdog)
 		if (this.worker) {
 			this.worker.terminate()
 			this.worker = null

@@ -28,7 +28,7 @@ export class BridgeLift extends THREE.Group {
 	readonly callTarget: THREE.Mesh
 	readonly casing: THREE.Mesh
 	private readonly car = new THREE.Group()
-	private readonly landingDoors: THREE.Mesh[] = []
+	private readonly landingDoors: THREE.Group[] = []
 	private readonly carDoors: THREE.Mesh[] = []
 	private readonly button = new THREE.MeshBasicMaterial({ color: 0xb7babc })
 	private readonly sign: THREE.CanvasTexture
@@ -37,7 +37,7 @@ export class BridgeLift extends THREE.Group {
 
 	constructor(toonMap: THREE.DataTexture) {
 		super()
-		this.name = "Bridge lift"
+		this.name = "bridge-lift"
 		const metal = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonMap })
 		// The shaft skins surround an empty well. Below the landing the front is closed.
 		const shaft: Plate[] = [
@@ -65,6 +65,7 @@ export class BridgeLift extends THREE.Group {
 			)
 		}
 		this.casing = plating(shaft, metal)
+		this.casing.name = "lift-shaft"
 		this.casing.castShadow = this.casing.receiveShadow = true
 		this.add(this.casing)
 
@@ -81,7 +82,11 @@ export class BridgeLift extends THREE.Group {
 			[rail, 0.344, 1.047, 0.028, side * 0.603, 0.52, -0.124],
 			[rail, 0.025, 0.026, 0.077, side * 0.51, 0.31, -0.64],
 		)
-		this.car.add(plating(cabin, metal))
+		// The mechanism animates the parent so the named assembly tracks its
+		// actual world position and keeps any local edits throughout the trip.
+		const carBody = new THREE.Group()
+		carBody.name = "lift-car"
+		carBody.add(plating(cabin, metal))
 		const handrail = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 1.22, 10),
 			new THREE.MeshStandardMaterial({ color: 0xb6b6bd, metalness: 0.48, roughness: 0.46 }))
 		handrail.rotation.z = Math.PI / 2
@@ -89,7 +94,8 @@ export class BridgeLift extends THREE.Group {
 		const ceilingLight = new THREE.Mesh(new THREE.BoxGeometry(1.03, 0.012, 0.13),
 			new THREE.MeshBasicMaterial({ color: 0xffeac9 }))
 		ceilingLight.position.set(0, 1.014, -0.405)
-		this.car.add(handrail, ceilingLight)
+		carBody.add(handrail, ceilingLight)
+		this.car.add(carBody)
 		this.car.position.y = parkedY
 		this.add(this.car)
 
@@ -112,12 +118,15 @@ export class BridgeLift extends THREE.Group {
 			stamping.scale.x = side
 			stamping.position.z = 0.021
 			leaf.add(stamping)
-			leaf.position.set(side * 0.208, 0, -0.066)
-			this.add(leaf)
-			this.landingDoors.push(leaf)
+			leaf.name = side < 0 ? "lift-door-left" : "lift-door-right"
+			const track = new THREE.Group()
+			track.position.set(side * 0.208, 0, -0.066)
+			track.add(leaf)
+			this.add(track)
+			this.landingDoors.push(track)
 			const inner = plating([[armor, 0.413, 1.018, 0.024, 0, 0.514, 0]], metal)
 			inner.position.set(side * 0.208, 0, -0.161)
-			this.car.add(inner)
+			carBody.add(inner)
 			this.carDoors.push(inner)
 		}
 
@@ -127,14 +136,17 @@ export class BridgeLift extends THREE.Group {
 			[shadow, 0.88, 0.176, 0.023, 0, 1.162, 0.007],
 		], metal)
 		this.add(console)
+		const button = new THREE.Group()
+		button.name = "lift-button"
+		button.position.set(0.566, 0.342, 0.055)
 		const call = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.058, 0.010, 16), this.button)
 		call.rotation.x = Math.PI / 2
-		call.position.set(0.566, 0.342, 0.055)
 		const arrowShape = new THREE.Shape()
 		arrowShape.moveTo(0, 0.024); arrowShape.lineTo(-0.025, -0.014); arrowShape.lineTo(0.025, -0.014); arrowShape.closePath()
 		const arrow = new THREE.Mesh(new THREE.ShapeGeometry(arrowShape), new THREE.MeshBasicMaterial({ color: 0x353745 }))
-		arrow.position.set(0.566, 0.342, 0.061)
-		this.add(call, arrow)
+		arrow.position.z = 0.006
+		button.add(call, arrow)
+		this.add(button)
 
 		const canvas = document.createElement("canvas")
 		canvas.width = 360
@@ -142,13 +154,13 @@ export class BridgeLift extends THREE.Group {
 		this.sign = new THREE.CanvasTexture(canvas)
 		this.sign.colorSpace = THREE.SRGBColorSpace
 		const head = new THREE.Mesh(new THREE.PlaneGeometry(0.823, 0.147), new THREE.MeshBasicMaterial({ map: this.sign }))
+		head.name = "lift-display"
 		head.position.set(0, 1.162, 0.021)
 		this.add(head)
 		this.setIndicator("idle")
 
 		this.callTarget = new THREE.Mesh(new THREE.PlaneGeometry(1.67, 1.29),
 			new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false }))
-		this.callTarget.name = "Lift call"
 		this.callTarget.position.set(0, 0.645, 0.065)
 		this.add(this.callTarget)
 	}

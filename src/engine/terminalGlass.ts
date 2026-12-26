@@ -79,6 +79,6 @@ export function createTerminalGlass(width: number, height: number, signal: THREE
 			}`,
 	})
 	const glass = new THREE.Mesh(face, material)
-	glass.name = "Command terminal glass"
+	glass.name = "terminal-glass"
 	return glass
 }

@@ -1,127 +1,150 @@
-import type { Tensor, TextGenerationPipeline } from "@huggingface/transformers"
+import type { TextGenerationPipeline, Tensor } from "@huggingface/transformers"
 
 export interface SkillQuery {
 	request: string
-	context: string
-	completed: string[]
+	examples: string[][]
 	zh: boolean
-	plan?: boolean
-	strict?: boolean
-	finish?: string
-	sequence?: boolean
-	authorize?: string
 }
 
-// Teacher forcing measures the model's probability of the actual words in a request.
-// Every candidate uses the same tokenizer, causal model and normalization.
-async function likelihood(pipe: TextGenerationPipeline, prefix: string, tokens: number[]) {
+// Use the local language model as a sentence encoder. After the same short
+// template, related requests predict similar continuations. Cache the public
+// examples only. Every visitor request gets a fresh forward pass.
+const exampleVectors = new Map<string, Float32Array>()
+const width = 2048
+
+// An optional, precomputed index saves hundreds of forward passes on CPU.
+// Keys are the full public examples. New or edited examples miss the cache.
+export async function loadSkillIndex(mirror = false) {
+	const url = mirror ? new URL("./skills/control-room/smollm2-q4-ms.bin", import.meta.url)
+		: new URL("./skills/control-room/smollm2-q4.bin", import.meta.url)
+	const response = await fetch(url)
+	if (!response.ok) return
+	const data = new Uint8Array(await response.arrayBuffer())
+	const offset = data.indexOf(10) + 1
+	if (!offset) return
+	const examples: string[] = JSON.parse(new TextDecoder().decode(data.subarray(0, offset)))
+	if (data.length !== offset + examples.length * width) return
+	for (const [i, example] of examples.entries()) {
+		const row = new Int8Array(data.buffer, offset + i * width, width)
+		const norm = Math.sqrt(row.reduce((sum, x) => sum + x * x, 0))
+		if (norm) exampleVectors.set(example, Float32Array.from(row, x => x / norm))
+	}
+}
+
+export async function encode(pipe: TextGenerationPipeline, sentences: string[]) {
 	const { Tensor: Input } = await import("@huggingface/transformers")
-	const context = pipe.tokenizer.encode(prefix, { add_special_tokens: false })
-	const ids = [...context, ...tokens.slice(0, -1)]
-	const input = new Input("int64", BigInt64Array.from(ids, BigInt), [1, ids.length])
-	const mask = new Input("int64", new BigInt64Array(ids.length).fill(1n), [1, ids.length])
-	const keep = new Input("int64", [BigInt(tokens.length)], [])
-	let out: Record<string, Tensor> | undefined
+	const prompts = sentences.map(sentence => 'Sentence: "' + sentence.toLowerCase().replace(/[!?.。？！]+$/u, "") + '" means')
+	const { input_ids, attention_mask } = pipe.tokenizer(prompts, { padding: true, add_special_tokens: false })
+	const keep = new Input("int64", [BigInt(input_ids.dims[1])], [])
+	let output: Record<string, Tensor> | undefined
 	try {
-		out = await pipe.model({ input_ids: input, attention_mask: mask, num_logits_to_keep: keep }) as Record<string, Tensor>
-		const logits = out.logits
+		output = await pipe.model({ input_ids, attention_mask, num_logits_to_keep: keep }) as Record<string, Tensor>
+		const logits = output.logits
 		const data = (logits.location === "cpu" ? logits.data : await logits.ort_tensor.getData()) as Float32Array
-		const vocab = logits.dims[2]
-		return tokens.map((id, i) => {
-			const offset = (logits.dims[1] - tokens.length + i) * vocab
-			let maximum = -Infinity
-			for (let j = offset; j < offset + vocab; j++) if (data[j] > maximum) maximum = data[j]
-			let denominator = 0
-			for (let j = offset; j < offset + vocab; j++) denominator += Math.exp(data[j] - maximum)
-			return data[offset + id] - maximum - Math.log(denominator)
+		const [, rows, vocab] = logits.dims
+		// Pool the model's predictions across the sentence. Weight later words
+		// more heavily, since the causal model has seen more context by then.
+		return sentences.map((_, i) => {
+			const vector = new Float32Array(width)
+			const token = new Float32Array(width)
+			let position = 0
+			for (let t = 0; t < rows; t++) {
+				const row = i * rows + t
+				if (!attention_mask.data[row]) continue
+				position++
+				let mean = 0
+				for (let j = 0; j < width; j++) {
+					token[j] = data[row * vocab + Math.floor(j * vocab / width)]
+					mean += token[j] / width
+				}
+				let length = 0
+				for (let j = 0; j < width; j++) {
+					token[j] -= mean
+					length += token[j] ** 2
+				}
+				const weight = position / (Math.sqrt(length) || 1)
+				for (let j = 0; j < width; j++) vector[j] += weight * token[j]
+			}
+			const norm = Math.sqrt(vector.reduce((sum, v) => sum + v * v, 0)) || 1
+			for (let j = 0; j < width; j++) vector[j] /= norm
+			return vector
 		})
 	} finally {
-		input.dispose()
-		mask.dispose()
+		input_ids.dispose()
+		attention_mask.dispose()
 		keep.dispose()
-		if (out) for (const tensor of Object.values(out)) tensor.dispose()
+		if (output) for (const tensor of Object.values(output)) tensor.dispose()
 	}
 }
 
-const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / Math.max(1, values.length)
-const baseline = new Map<string, number>()
+function similarity(a: Float32Array, b: Float32Array, center: Float32Array) {
+	let product = 0, aa = 0, bb = 0
+	for (let i = 0; i < width; i++) {
+		const x = a[i] - center[i], y = b[i] - center[i]
+		product += x * y
+		aa += x * x
+		bb += y * y
+	}
+	return product / (Math.sqrt(aa * bb) || 1)
+}
 
-/** Symmetric language-model retrieval. The reverse direction subtracts a content-free baseline. */
 export async function selectSkill(
-	pipe: TextGenerationPipeline, guide: string, query: SkillQuery, choices: readonly string[], report: (i: number) => void, cancelled: () => boolean = () => false,
+	pipe: TextGenerationPipeline, query: SkillQuery, choices: readonly string[],
+	report: (done: number) => void, cancelled: () => boolean,
 ): Promise<{ text: string; alternatives?: string[] }> {
-	const encode = (s: string) => pipe.tokenizer.encode(s, { add_special_tokens: false }).slice(0, 100)
-	const target = pipe.tokenizer.encode(query.request, { add_special_tokens: false })
-	// A qualification or a refusal may be the last part of the instruction.
-	if (!target.length || target.length > 100 || !choices.length) return { text: "" }
-	const reverse = (user: string) => query.zh ? "请求：" + user + "\n服务：" : "Request: " + user + "\nService: "
-	const prompt = (service: string) => query.zh ? "服务：" + service + "\n用户的请求：" : "Service: " + service + "\nThe visitor asks: "
-	const context = [guide, query.context].filter(Boolean).join("\n") + "\n"
-	const evidence: number[][] = []
-	const forward: number[] = [], reverseGain: number[] = []
-	for (const [i, item] of choices.entries()) {
+	const tokens = pipe.tokenizer.encode(query.request, { add_special_tokens: false })
+	if (!tokens.length || tokens.length > 160) return { text: "" }
+
+	// Batch similar lengths to keep temporary WebGPU buffers small.
+	const examples = query.examples.flat()
+	const missing = [...new Set(examples)].filter(text => !exampleVectors.has(text))
+	missing.sort((a, b) => a.length - b.length)
+	for (let i = 0; i < missing.length; i += 8) {
 		if (cancelled()) throw new Error("Selection cancelled.")
-		const words = encode(item)
-		const label = (query.zh ? "zh/" : "en/") + item
-		let neutral = baseline.get(label)
-		if (neutral === undefined) {
-			neutral = mean(await likelihood(pipe, reverse("—"), words))
-			if (baseline.size >= 180) baseline.clear()
-			baseline.set(label, neutral)
-		}
-		const direct = await likelihood(pipe, context + prompt(item), target)
-		const relevance = mean(await likelihood(pipe, reverse(query.request), words)) - neutral
-		forward.push(mean(direct))
-		reverseGain.push(relevance)
-		const cumulative = [0]
-		for (const value of direct) cumulative.push(cumulative.at(-1)! + value + 0.5 * relevance)
-		evidence.push(cumulative)
-		report(i + 1)
+		// The bundled index may finish loading during the first request.
+		const batch = missing.slice(i, i + 8).filter(text => !exampleVectors.has(text))
+		if (!batch.length) continue
+		const vectors = await encode(pipe, batch)
+		batch.forEach((text, index) => exampleVectors.set(text, vectors[index]))
+		report(query.examples.filter(group => group.every(text => exampleVectors.has(text))).length)
 	}
-	const n = target.length
-	const minSpan = Math.min(3, n)
-	// Compare whole-request plans to contiguous sub-requests in the visitor's original order.
-	// An extra segment must earn back the model-selection cost of adding another cut to the request.
-	const penalty = Math.log(Math.max(2, n)) / 2
-	const scores = evidence.map(row => row[n])
-	const singleBest = Math.max(...scores)
-	let unresolvedOrder = false
-	const previous = query.completed.map(d => choices.indexOf(d)).filter(i => i >= 0)
-	if (previous.length) {
-		let covered = evidence[previous[0]]
-		for (const prior of previous.slice(1)) {
-			const next = evidence[prior]
-			covered = covered.map((_, end) => {
-				let score = -Infinity
-				for (let k = minSpan; k + minSpan <= end; k++) score = Math.max(score, covered[k] + next[end] - next[k])
-				return score
-			})
-		}
-		for (const [i, row] of evidence.entries()) {
-			scores[i] = -Infinity
-			for (let k = minSpan; k + minSpan <= n; k++) scores[i] = Math.max(scores[i], covered[k] + row[n] - row[k] - penalty)
-		}
-		if (Math.max(...scores) <= covered[n]) {
-			if (query.sequence && previous.length === 1) unresolvedOrder = true
-			else return { text: query.finish ?? "" }
-		}
-	} else if (query.plan) {
-		for (const [i, row] of evidence.entries()) {
-			for (const [j, next] of evidence.entries()) {
-				if (i === j) continue
-				for (let k = minSpan; k + minSpan <= n; k++) scores[i] = Math.max(scores[i], row[k] + next[n] - next[k] - penalty)
-			}
-		}
+	if (cancelled()) throw new Error("Selection cancelled.")
+	const [request] = await encode(pipe, [query.request])
+	const center = new Float32Array(width)
+	for (const example of examples) {
+		const vector = exampleVectors.get(example)!
+		for (let i = 0; i < width; i++) center[i] += vector[i] / examples.length
 	}
-	if (query.plan && query.sequence && !previous.length && Math.max(...scores) < singleBest + penalty) unresolvedOrder = true
-	let best = 0
-	for (let i = 1; i < scores.length; i++) if (scores[i] > scores[best]) best = i
-	const other = Math.max(...scores.filter((_, i) => i !== best))
-	const disagreement = query.strict && (Math.max(...forward) - forward[best] > 0.08 || Math.max(...reverseGain) - reverseGain[best] > 0.10)
-	const margin = choices[best] === query.authorize ? 0.48 : query.strict ? 0.065 : 0.027
-	if (unresolvedOrder || !Number.isFinite(scores[best]) || disagreement || (scores[best] - other) / n < margin) {
-		const ordered = choices.map((text, i) => ({ text, score: scores[i] })).sort((a, b) => b.score - a.score)
-		return { text: "", alternatives: ordered.slice(0, 3).map(row => row.text) }
+	const ranked = choices.map((text, i) => {
+		const matches = query.examples[i].map(example => ({
+			example, score: similarity(request, exampleVectors.get(example)!, center),
+		}))
+		return { text, ...matches.sort((a, b) => b.score - a.score)[0] }
+	}).sort((a, b) => b.score - a.score)
+	const [first, second] = ranked
+	report(choices.length)
+	if (!Number.isFinite(first.score) || first.score < 0.4) return { text: "" }
+	// A request to leave something alone may name exactly the same target.
+	// Contrast the winning action with its negated forms in the same space.
+	if (choices.includes("keep") && first.text !== "keep" && first.score < 0.96) {
+		if (cancelled()) throw new Error("Selection cancelled.")
+		const prefixes = query.zh ? ["别", "不要", "请不要", "请", "帮我", "我想"]
+			: ["don't ", "do not ", "please don't ", "please ", "could you ", "I want to "]
+		const variants = await encode(pipe, prefixes.map(prefix => prefix + first.example))
+		const scores = variants.map(v => similarity(request, v, center))
+		const positive = Math.max(first.score, ...scores.slice(3))
+		if (Math.max(...scores.slice(0, 3)) > positive + 0.06) return { text: "keep" }
+		first.score = positive
 	}
-	return { text: choices[best] }
+	if (first.text === "keep") return { text: "keep" }
+	if (second && (first.example === second.example || (first.score < 0.99 && first.score - second.score < 0.035))) {
+		return { text: "", alternatives: [first.text, second.text] }
+	}
+	// Browser handoffs need a clear destination, particularly when several
+	// catalog entries differ only by their position in the returned list.
+	const tool = first.text.split(":")[0]
+	if ((tool === "open" || tool === "email") && first.score < 0.8) {
+		return { text: "", alternatives: [first.text, "keep"] }
+	}
+	return { text: first.text }
 }

@@ -1,10 +1,26 @@
 import type { TextGenerationPipeline, Tensor } from "@huggingface/transformers"
-import { selectSkill, type SkillQuery } from "../agent/skillSelection"
+import { loadSkillIndex, selectSkill, type SkillQuery } from "../agent/skillSelection"
 import { MODEL_ID, MODEL_DTYPE } from "../config/localModel"
 
 let generator: TextGenerationPipeline | null = null
 let activeBackend: "webgpu" | "wasm" = "wasm"
 let loadingPromise: Promise<void> | null = null
+
+const primary = { host: "https://huggingface.co/", revision: "main" }
+const mirror = { host: "https://modelscope.cn/models/", revision: "c134cb42e51e0d1f29041149173377c623c99b25" }
+
+async function fetchModelFile(input: string | URL, init?: RequestInit) {
+	const url = String(input)
+	if (![primary, mirror].some(source => url.startsWith(source.host + MODEL_ID + "/resolve/"))) return fetch(input, init)
+	// Limit the wait for headers only. Large weights may take minutes to stream.
+	const controller = new AbortController()
+	const timeout = setTimeout(() => controller.abort(), 8000)
+	try {
+		return await fetch(input, { ...init, credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal })
+	} finally {
+		clearTimeout(timeout)
+	}
+}
 
 async function detectBackend(): Promise<"webgpu" | "wasm"> {
 	try {
@@ -40,6 +56,12 @@ async function ensureLoaded(): Promise<void> {
 		const { env, pipeline } = await import("@huggingface/transformers")
 		env.allowLocalModels = false
 		env.useBrowserCache = true
+		env.fetch = fetchModelFile
+		// Vite already ships the asyncify runtime. Keep the alternate build for older Safari.
+		const wasm = env.backends.onnx.wasm
+		if (wasm && typeof wasm.wasmPaths === "object" && String(wasm.wasmPaths.wasm).endsWith(".asyncify.wasm")) {
+			wasm.wasmPaths = undefined
+		}
 
 		activeBackend = await detectBackend()
 		self.postMessage({
@@ -53,10 +75,12 @@ async function ensureLoaded(): Promise<void> {
 		let loaded = 0
 		let total: number | null = null
 		let lastPercent = -1
+		let weightsReady = false
 		let lastReport = 0
 		const onProgress = (info: { status: string; loaded?: number; total?: number; file?: string }) => {
 			if (!info.file?.endsWith(".onnx")) return
 			if (info.status === "done") {
+				weightsReady = true
 				self.postMessage({ type: "status", backend: activeBackend, file: "Preparing inference engine", progress: loaded ? 100 : 0, loaded, total: loaded || null })
 				return
 			}
@@ -78,32 +102,47 @@ async function ensureLoaded(): Promise<void> {
 			})
 		}
 
-		try {
-			generator = (await pipeline("text-generation", MODEL_ID, {
-				dtype: MODEL_DTYPE,
-				device: activeBackend,
-				progress_callback: onProgress,
-			})) as TextGenerationPipeline
-		} catch (firstErr) {
-			if (activeBackend === "webgpu") {
-				activeBackend = "wasm"
+		const cached = async (source: typeof primary) => {
+			const key = `${source.host}${MODEL_ID}/resolve/${source.revision}/onnx/model_${MODEL_DTYPE}.onnx`
+			try {
+				return Boolean(await self.caches?.match(key, { cacheName: env.cacheKey }))
+			} catch {
+				return false
+			}
+		}
+		const preferMirror = !(await cached(primary)) && await cached(mirror)
+		const sources = preferMirror ? [mirror, primary] : [primary, mirror]
+		for (const source of sources) {
+			// The pipeline's metadata probes omit the revision. Pin those requests
+			// too so each source has a consistent config, tokenizer and weights.
+			env.remoteHost = source.host
+			env.remotePathTemplate = `{model}/resolve/${source.revision}/`
+			if (source === mirror) self.postMessage({ type: "status", backend: activeBackend, file: "Loading SmolLM2 from ModelScope…" })
+			const load = () => {
 				loaded = 0
 				total = null
 				lastPercent = -1
-				self.postMessage({
-					type: "status",
-					phase: "loading",
-					backend: activeBackend,
-					file: "WebGPU unavailable · switching to WASM",
-				})
-				generator = (await pipeline("text-generation", MODEL_ID, {
+				weightsReady = false
+				return pipeline("text-generation", MODEL_ID, {
+					revision: source.revision,
 					dtype: MODEL_DTYPE,
-					device: "wasm",
+					device: activeBackend,
 					progress_callback: onProgress,
-				})) as TextGenerationPipeline
-			} else {
-				throw firstErr
+				})
 			}
+			try {
+				generator = await load()
+			} catch (err) {
+				if (!weightsReady && source === sources[0]) continue
+				if (!weightsReady || activeBackend !== "webgpu") throw err
+				activeBackend = "wasm"
+				self.postMessage({ type: "status", backend: activeBackend, file: "WebGPU unavailable · switching to WASM" })
+				generator = await load()
+			}
+			// The exports have different quantization. Only load the matching
+			// vectors. Inference can still start if the optional asset is missing.
+			void loadSkillIndex(source === mirror).catch(() => {})
+			break
 		}
 
 		self.postMessage({
@@ -125,13 +164,13 @@ async function ensureLoaded(): Promise<void> {
 }
 
 // Compare the model's next-token scores only among the tools offered for this turn.
-async function choiceProcessor(words: readonly string[], pipe: TextGenerationPipeline) {
+async function choiceProcessor(words: readonly string[], pipe: TextGenerationPipeline, completion = false) {
 	const { LogitsProcessorList, LogitsProcessor } = await import("@huggingface/transformers")
 	const ids = new Set<number>()
 	for (const word of words) {
 		const before = ids.size
-		for (const prefix of ["", " "]) {
-			for (const spelling of [word, word[0].toUpperCase() + word.slice(1)]) {
+		for (const prefix of completion ? [" "] : ["", " "]) {
+			for (const spelling of completion ? [word] : [word, word[0].toUpperCase() + word.slice(1)]) {
 				const tokens = pipe.tokenizer.encode(prefix + spelling, { add_special_tokens: false })
 				if (tokens.length === 1) ids.add(tokens[0])
 			}
@@ -185,7 +224,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 						self.postMessage({ type: "inference", id: msg.id, generated: count, limit: msg.choices!.length, unit: "candidates" })
 					}
 					report(0)
-					const selection = await selectSkill(generator, msg.systemPrompt ?? "", input, msg.choices, report, () => !outstanding.has(msg.id!))
+					const selection = await selectSkill(generator, input, msg.choices, report, () => !outstanding.has(msg.id!))
 					self.postMessage({ type: "generated", id: msg.id, ok: true, ...selection, evaluatedOptions, ms: Math.round(performance.now() - t0), backend: activeBackend })
 					return
 				}
@@ -202,6 +241,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 					skip_prompt: true,
 					callback_function: () => {},
 					token_callback_function(tokens) {
+						if (!outstanding.has(msg.id!)) throw new Error("Generation cancelled.")
 						generated += tokens.length
 						report()
 					},
@@ -209,10 +249,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 				const output = (await generator(msg.completion ? msg.userPrompt ?? "" : messages, {
 					max_new_tokens: limit,
 					streamer,
-					do_sample: !!msg.completion,
+					do_sample: !!msg.completion && !msg.choices,
 					return_full_text: false,
-					...(msg.completion && { temperature: 0.7, repetition_penalty: 1.15 }),
-					...(msg.choices && { logits_processor: await choiceProcessor(msg.choices, generator) }),
+					...(msg.completion && !msg.choices && { temperature: 0.7, repetition_penalty: 1.15 }),
+					...(msg.choices && { logits_processor: await choiceProcessor(msg.choices, generator, msg.completion) }),
 				})) as Array<{ generated_text: Array<{ role: string; content: string }> | string }>
 
 				const first = output[0]?.generated_text

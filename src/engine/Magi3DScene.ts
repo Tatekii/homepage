@@ -3,11 +3,12 @@ import { modelMeterFraction } from "../sandbox/LocalModelClient"
 import { CommandCrew } from "./commandCrew"
 import { CommandDisplays } from "./commandDisplays"
 import { CommandLighting } from "./commandLighting"
+import { SceneGraph } from "./SceneGraph"
 import { createTerminalGlass } from "./terminalGlass"
 import { buildGalleryWalls, GLAZING_REFLECTION_LAYER, upperWallReturn } from "./commandGalleryWalls"
 import { BridgeLift } from "./bridgeLift"
 import { createMagiIndicator, getMagiStates, MAGI_ROLES, type MagiRole, type MagiIndicator } from "./magiIndicators"
-import { getCommandView, type CommandView } from "./commandViews"
+import { COMMAND_VIEW_IDS, getCommandView, type CommandView } from "./commandViews"
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js"
 import type { AgentSimulator, TraceSnapshot } from "../agent/AgentSimulator"
 import { toLoopPhase, type LoopPhase, type ModuleSlotId } from "../thread/ThreadGraph"
@@ -126,7 +127,7 @@ function buildFrontWall(cladding: THREE.Material, glass: ReturnType<typeof creat
 	const wall = endWallShell(cladding, true)
 	const { width, height } = glass.geometry.parameters
 	const cabinet = new THREE.Group()
-	cabinet.name = "Lower terminal cabinet"
+	cabinet.name = "terminal"
 	// The sill sits above the basin floor; wall-local +Z faces the command bridge.
 	cabinet.position.set(0, 3.25, 0.27)
 	cabinet.rotation.x = THREE.MathUtils.degToRad(-3)
@@ -163,6 +164,7 @@ export class Magi3DScene implements CommandStage {
 	private readonly displays: CommandDisplays
 	private readonly terminalGlass: ReturnType<typeof createTerminalGlass>
 	private readonly lighting: CommandLighting
+	private readonly graph: SceneGraph
 	private readonly glazingTarget = new THREE.WebGLCubeRenderTarget(128, {
 		generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter,
 	})
@@ -181,7 +183,7 @@ export class Magi3DScene implements CommandStage {
 
 	constructor(
 		private readonly container: HTMLElement,
-		private readonly simulator: AgentSimulator,
+		private readonly simulator: Pick<AgentSimulator, "consumeDirty" | "getSnapshot">,
 		private readonly callbacks: StageCallbacks = {},
 	) {
 		this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" })
@@ -201,7 +203,7 @@ export class Magi3DScene implements CommandStage {
 
 		this.cw = Math.max(container.clientWidth || 912, 1)
 		this.ch = Math.max(container.clientHeight || 800, 1)
-		const requestedView = new URLSearchParams(window.location.search).get("view")
+		const requestedView = container.dataset.view ?? new URLSearchParams(window.location.search).get("view")
 		this.homeView = getCommandView(requestedView ?? (this.cw < 660 && this.ch > this.cw ? "tower" : "hall"))
 		this.view = this.homeView
 		this.camera = new THREE.PerspectiveCamera(this.homeView.fov, this.cw / this.ch, 0.04, 120)
@@ -211,8 +213,7 @@ export class Magi3DScene implements CommandStage {
 		this.controls.enableDamping = true
 		this.controls.dampingFactor = 0.08
 		this.controls.target.set(...this.view.target)
-		this.controls.minDistance = Math.min(6, this.camera.position.distanceTo(this.controls.target))
-		this.controls.maxDistance = Math.max(30, this.camera.position.distanceTo(this.controls.target))
+		this.setCameraBounds()
 		this.controls.maxPolarAngle = Math.PI * 0.55
 		this.controls.addEventListener("start", () => {
 			this.renderer.domElement.style.cursor = "grabbing"
@@ -355,10 +356,12 @@ export class Magi3DScene implements CommandStage {
 		}))
 		terrainMesh.name = "Module traffic survey"
 		this.holograms = { grid: holoGrid, diamond: diamondWall, heat: heatSlab, traffic: terrainMesh }
+		for (const [id, screen] of Object.entries(this.holograms)) screen.name = id
 
 		terrainMesh.position.set(chartTable.x, 0.87, 4.95)
 		faceBridge(terrainMesh, -83)
 		this.scene.add(terrainMesh)
+		this.graph = new SceneGraph(this.scene, this.camera, this.controls, this.toonMap)
 
 		// Only the fixed architectural masses cast shadows. One shadow pass suffices for every camera.
 		this.scene.traverse(part => {
@@ -522,12 +525,21 @@ export class Magi3DScene implements CommandStage {
 			previous.gate.sandbox !== snap.gate.sandbox || previous.gate.model.phase !== snap.gate.model.phase)))) this.refreshGlazing()
 
 		this.controls.update()
+		const previousLiftState = this.lift.state
 		this.lift.update(elapsed, this.reducedMotion.matches)
+		if (previousLiftState !== this.lift.state && this.lastSnap) this.callbacks.onTraceUpdate?.(this.lastSnap)
 		const moving = (snap.running || snap.replaying) && !snap.pausedNextLabel
 		this.crew.update(this.reducedMotion.matches ? 0 : dt, moving ? this.livePhase : "idle", this.fault)
 		this.lighting.updateCutaway(this.camera.position.x, this.camera.position.z)
 		MAGI_ROLES.forEach((role, i) => this.instruments[role].setTime(now / 1000 + i * 0.73, !this.reducedMotion.matches))
 		this.renderer.render(this.scene, this.camera)
+	}
+
+	private setCameraBounds(): void {
+		// Even a close-up or the overhead view needs room to move in both directions.
+		const distance = this.controls.getDistance()
+		this.controls.minDistance = Math.min(6, distance / 2)
+		this.controls.maxDistance = Math.max(30, distance * 1.5)
 	}
 
 	public showView(id: string): boolean {
@@ -540,9 +552,7 @@ export class Magi3DScene implements CommandStage {
 		this.controls.enableDamping = true
 		this.camera.position.set(...view.eye)
 		this.controls.target.set(...view.target)
-		const distance = this.camera.position.distanceTo(this.controls.target)
-		this.controls.minDistance = Math.min(6, distance)
-		this.controls.maxDistance = Math.max(30, distance)
+		this.setCameraBounds()
 		this.camera.fov = view.fov
 		this.handleResize()
 		this.controls.update()
@@ -551,21 +561,67 @@ export class Magi3DScene implements CommandStage {
 
 	public getSceneSnapshot(): SceneSnapshot {
 		const eye = this.camera.position.toArray(), target = this.controls.target.toArray()
-		const calibrated = eye.every((v, i) => Math.abs(v - this.view.eye[i]) < 0.001 && Math.abs(target[i] - this.view.target[i]) < 0.001)
+		const calibrated = this.camera.fov === this.view.fov && eye.every((v, i) => Math.abs(v - this.view.eye[i]) < 0.001 && Math.abs(target[i] - this.view.target[i]) < 0.001)
 		const visible = PROJECTION_LAYERS.filter(key => key !== "all" && this.holograms[key].visible)
-		return { renderer: "3d", view: calibrated ? this.view.id : "orbit", camera: { eye, target }, lift: this.lift.state, cabin: this.lift.cabin,
-			projection: visible.length === 1 ? visible[0] : "all", lighting: this.lighting.mode, crew: this.crew.read() }
+		return { renderer: "3d", nodes: this.graph.snapshot(), view: calibrated ? this.view.id : "orbit", camera: { eye, target }, lift: this.lift.state, cabin: this.lift.cabin,
+			projection: visible.length === PROJECTION_LAYERS.length - 1 ? "all" : visible.join(", ") || "none",
+			lighting: this.lighting.mode, crew: this.crew.read() }
 	}
 
 	public executeScene(action: SceneAction): SceneResult {
 		let ok = true, text = ""
 		switch (action.type) {
+			case "edit":
+				try {
+					text = this.graph.apply(action.edit)
+					if (action.edit.op !== "list" && action.edit.op !== "read") {
+						this.renderer.shadowMap.needsUpdate = true
+						this.lighting.updateCutaway(this.camera.position.x, this.camera.position.z)
+					}
+				} catch (error) {
+					ok = false
+					text = error instanceof Error ? error.message : "The scene edit failed."
+				}
+				break
 			case "inspect": break
 			case "view":
 				if (action.id === "reset") this.resetCamera()
+				else if (action.id === "next") {
+					const index = COMMAND_VIEW_IDS.indexOf(this.view.id)
+					ok = this.showView(COMMAND_VIEW_IDS[(index + 1) % COMMAND_VIEW_IDS.length])
+				}
 				else ok = this.showView(action.id)
 				text = ok ? "Camera · " + this.view.id : "Unknown camera view."
 				break
+			case "orbit": {
+				const angle = action.degrees % 360
+				if (!Number.isFinite(angle)) {
+					ok = false
+					text = "Enter a finite rotation angle in degrees."
+					break
+				}
+				// Apply the full angle before the next tool reads the camera.
+				this.controls.enableDamping = false
+				this.controls.rotateLeft(-THREE.MathUtils.degToRad(angle))
+				this.controls.enableDamping = true
+				text = angle === 0 ? "Camera · orientation unchanged"
+					: "Camera · orbit " + Math.abs(angle) + "° " + (angle > 0 ? "right" : "left")
+				break
+			}
+			case "zoom": {
+				if (!Number.isFinite(action.factor) || action.factor <= 0) {
+					ok = false
+					text = "Zoom needs a positive scale factor."
+					break
+				}
+				const before = this.controls.getDistance()
+				this.controls.dollyIn(1 / action.factor)
+				const distance = this.controls.getDistance()
+				text = "Camera · zoom " + (before / distance).toFixed(2) + "× · distance " + distance.toFixed(2)
+				if (before / action.factor < this.controls.minDistance) text += " · near limit"
+				if (before / action.factor > this.controls.maxDistance) text += " · far limit"
+				break
+			}
 			case "lift": {
 				const started = this.lift.activate()
 				text = started ? "Bridge lift · up." : "Bridge lift already in service · " + this.lift.state + "."
@@ -593,7 +649,9 @@ export class Magi3DScene implements CommandStage {
 		}
 		const scene = this.getSceneSnapshot()
 		if (action.type === "inspect") {
+			if (action.path) scene.nodes?.push(this.graph.resolve(action.path))
 			text = "3D · view " + scene.view + " · lift " + scene.lift + " · projection " + scene.projection + " · lighting " + scene.lighting
+			text += " · key " + this.graph.resolve("key-light").fields.intensity + " · fog " + this.graph.resolve("room").fields.density
 			if (scene.view === "orbit" && scene.camera) text += " · eye " + scene.camera.eye.map(v => v.toFixed(2)).join(", ")
 		}
 		if (action.type === "inspect" || (ok && action.type === "crew")) {
@@ -627,6 +685,7 @@ export class Magi3DScene implements CommandStage {
 		this.renderer.domElement.removeEventListener("webglcontextlost", this.handleContextLoss)
 		this.renderer.domElement.removeEventListener("webglcontextrestored", this.refreshGlazing)
 		this.controls.dispose()
+		this.graph.dispose()
 		this.crew.dispose()
 		this.lift.dispose()
 		for (const role of MAGI_ROLES) this.instruments[role].dispose()

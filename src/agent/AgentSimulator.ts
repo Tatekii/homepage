@@ -1,3 +1,4 @@
+import { planEdit } from "./scenePlan"
 import { MODEL_NAME } from "../config/localModel"
 import {
 	execInIframeSandbox,
@@ -10,25 +11,15 @@ import {
 } from "../sandbox/BrowserSandbox"
 import { LocalModelClient, type LocalModelStatus } from "../sandbox/LocalModelClient"
 import type { LoopEvent, ModuleSlotId, RuntimeGate, StepMode } from "../thread/ThreadGraph"
-import { nextPlaygroundAction, type Operation } from "./playground"
-import type { SkillQuery } from "./skillSelection"
-import type { CommandStage, SceneAction, SceneSnapshot } from "../engine/CommandStage"
+import { nextPlaygroundAction, type Operation, type Option } from "./playground"
+import type { ScenePort, SceneAction, SceneSnapshot } from "../engine/CommandStage"
 
 type VisitResult = PortfolioResult & { request?: PortfolioRequest }
 
 interface PendingChoice {
 	prompt: string
 	remaining: string[]
-	start: number
-	question: string
-	label: string
-	options: readonly string[]
-	titles: readonly string[]
-	answers: Map<string, string>
-	observations: string[]
-	executed: Operation[]
-	history: readonly string[]
-	lastResult?: VisitResult
+	options: Option[]
 }
 
 export interface TraceSnapshot {
@@ -45,12 +36,17 @@ export interface TraceSnapshot {
 
 const cancelled: VisitResult = { ok: false, text: "Command cancelled.", ms: 0 }
 
+function sceneToolName(action: SceneAction) {
+	return "scene." + (action.type === "edit" ? action.edit.op : action.type)
+}
+
 function describeScene({ renderer, view, lift, projection, lighting, crew }: SceneSnapshot): string {
 	const assignments = crew.map(({ group, task }) => group + "=" + task).join(", ")
 	return `Room ${renderer}. Camera=${view}, elevator=${lift}, projection=${projection}, lights=${lighting}. Crew: ${assignments}.`
 }
 
 export class AgentSimulator {
+	private lastObject?: string
 	private pendingChoice: PendingChoice | null = null
 	private portfolio: PortfolioContext = { projects: [], selected: null }
 	private events: LoopEvent[] = []
@@ -173,7 +169,7 @@ export class AgentSimulator {
 		return result
 	}
 
-	public async runSceneCommand(prompt: string, actions: readonly SceneAction[], stage: CommandStage): Promise<PortfolioResult> {
+	public async runSceneCommand(prompt: string, actions: readonly SceneAction[], stage: ScenePort): Promise<PortfolioResult> {
 		const gen = this.beginRun(prompt)
 		let result: PortfolioResult = { ok: false, ms: 0, text: "No scene action supplied." }
 		for (const [index, action] of actions.entries()) {
@@ -237,181 +233,108 @@ export class AgentSimulator {
 			badge: "RESULT", title: name, subtitle: result.ok ? "Public workspace" : "Command failed", detail: result.text,
 			status: result.ok ? "done" : "error", isError: !result.ok, latencyMs: result.ms, accentRole: "tools",
 		})
+		if (result.ok && request.command !== "scan") this.lastObject = undefined
 		if (result.ok && result.projects) this.portfolio = { projects: result.projects, selected: null }
 		if (result.ok && result.project) this.portfolio = { ...this.portfolio, selected: result.project }
 		return result
 	}
 
-	public async visit(input: string, stage: () => CommandStage, notice: (text: string, kind?: "tool" | "notice") => void): Promise<VisitResult> {
+	public async visit(input: string, stage: () => ScenePort, notice: (update: string | VisitResult) => void): Promise<VisitResult> {
 		const pending = this.pendingChoice
-		const precedingEvents = this.events
 		const gen = this.beginRun(input)
-		// Explicit list separators preserve the visitor's order. Each item still needs a model decision.
-		let remaining = input.split(/[;；\n]+/u).map(part => part.trim()).filter(Boolean)
-		let prompt = remaining.shift() ?? input
-		let start = 0
-		let history: readonly string[] = this.contextMessages.slice(-9, -1)
-		let observations: string[] = []
-		let previousObservationCount = 0
-		let executed: Operation[] = []
-		let answers = new Map<string, string>()
-		let visitorChoice: { label: string; option: string } | undefined
-		let result: VisitResult | undefined
-		let reported: VisitResult | undefined
-		const showResult = () => {
-			if (result && result !== reported) notice(result.text)
-			reported = result
-		}
-		let iteration = 0
-		if (remaining.length >= 5) {
+		// Only a choice from the displayed question resumes it. A different
+		// prompt starts a fresh turn so an old question cannot trap the visitor.
+		const picked = pending?.options.find((option, i) => input === String(i + 1) || input === option.title)
+		const parts = picked && pending ? [pending.prompt, ...pending.remaining]
+			: input.split(/(?:[;；\n。！？!?]+|\.\s+|[,，]?\s*(?:然后|\b(?:and\s+)?then\b)\s*)/iu).map(part => part.trim()).filter(Boolean)
+		if (!parts.length) parts.push(input)
+		if (parts.length > 5) {
 			const limit = { ok: false, ms: 0, text: /\p{Script=Han}/u.test(input) ? "每轮最多处理五项。你想先从哪一项开始？" : "Which five items would you like to start with?" }
 			this.finishTurn(limit, "Playground")
 			return limit
 		}
+
+		let result: VisitResult = cancelled
+		let iteration = 0
 		try {
 			const skill = readVfsSkill("/workspace/skills/control-room/SKILL.md")
 			this.pushEvent({ id: this.nextId("skill"), iteration, phase: "observe", messageRole: "tool_result", stopReason: null,
 				moduleId: "vfs", fromModule: "vfs", toModule: "context", direction: "in", badge: "SKILL", title: "control-room/SKILL.md",
 				subtitle: skill.bytes + " B", detail: skill.path, status: "done", accentRole: "skill" })
-			if (pending) {
-				const numbered = Number(input.trim())
-				const index = Number.isInteger(numbered) && String(numbered) === input.trim() ? numbered - 1 : null
-				const zh = /\p{Script=Han}/u.test(pending.prompt + input)
-				const fresh = zh ? "开始另外一项请求。" : "Start a different request."
-				let answer = index !== null ? pending.options[index] : undefined
-				const exact = pending.titles.indexOf(input.trim())
-				if (index === null && exact >= 0) answer = pending.options[exact]
-				if (index === null && !answer) {
-					const options = [...pending.options, fresh]
-					const query = { request: input, context: pending.question, zh, completed: [], strict: true }
-					const reply = await this.trackInference(0, "Resolve clarification", gen,
-						() => this.modelClient.chooseSkill(skill.content, query, options), options.length)
-					if (!reply || gen !== this.runGen) return cancelled
+			for (const [index, prompt] of parts.entries()) {
+				iteration = index + 1
+				const zh = /\p{Script=Han}/u.test(prompt)
+				const infer = async (label: string, options: Option[], request = prompt) => {
+					if (!(await this.gateStep(label, gen))) return { text: "" }
+					const query = { request, zh, examples: options.map(option => option.examples) }
+					const choices = options.map(option => option.id)
+					const reply = await this.trackInference(iteration, label, gen,
+						() => this.modelClient.chooseSkill(query, choices), choices.length)
+					if (!reply) return { text: "" }
 					if (!reply.ok) throw new Error(reply.text || "Local inference failed.")
-					answer = reply.text || fresh
-				}
-				if (answer !== fresh && (!answer || !pending.options.includes(answer))) {
-					this.events = precedingEvents.concat(this.events)
-					this.pendingChoice = pending
-					const reply = { ok: true, ms: 0, text: pending.question, choices: pending.titles }
-					this.finishTurn(reply, "Clarification")
 					return reply
 				}
-				if (answer && answer !== fresh) {
-					if (index !== null || exact >= 0) visitorChoice = { label: pending.label, option: answer }
-					this.events = precedingEvents.concat(this.events)
-					prompt = pending.prompt
-					remaining = pending.remaining
-					start = pending.start
-					history = pending.history
-					executed = pending.executed
-					observations = pending.observations
-					previousObservationCount = observations.length
-					answers = pending.answers
-					result = pending.lastResult
-					reported = result
-					answers.set(pending.label, answer)
+				const chosen = index === 0 ? picked?.id : undefined
+				const decode = async (label: string, prefix: string, tokens: string[]) => {
+					if (!(await this.gateStep(label, gen))) return "none"
+					const reply = await this.runReasonStep(iteration, label, "", prefix, 1, gen, tokens, true)
+					if (!reply) return "none"
+					if (!reply.ok) throw new Error(reply.text)
+					return reply.text.trim().toLowerCase()
 				}
-			}
-			const zh = /\p{Script=Han}/u.test(prompt)
-			const ranked = new Map<string, readonly string[]>()
-			const infer = async (label: string, guide: string, query: SkillQuery, choices: readonly string[]) => {
-				if (gen !== this.runGen || !(await this.gateStep(label, gen))) return null
-				const confirmed = answers.get(label)
-				if (confirmed && choices.includes(confirmed)) return confirmed
-				const reply = await this.trackInference(iteration, label, gen, () => this.modelClient.chooseSkill(guide, query, choices), choices.length)
-				if (!reply) return null
-				if (!reply.ok) throw new Error(reply.text || "Local inference failed.")
-				// The visitor can elect to skip a step. A model guess alone must not drop it.
-				if (label === "Check requested action" && reply.text && reply.text !== query.authorize) {
-					ranked.set(label, [reply.text])
-					return null
-				}
-				if (choices.includes(reply.text)) answers.set(label, reply.text)
-				if (reply.alternatives?.length) ranked.set(label, reply.alternatives)
-				return reply.text
-			}
-			while (executed.length < 5) {
-				iteration = executed.length + 1
-				const previous = executed.slice(start)
-				const call = await nextPlaygroundAction(prompt, {
-					history: history.concat(observations.slice(0, start)), observations: observations.slice(start), executed: previous,
-					portfolio: this.portfolio, scene: describeScene(stage().getSceneSnapshot()), skillGuide: skill.content, visitorChoice,
-				}, infer)
+				const path = prompt.match(/\b[a-z][a-z0-9-]*(?:\/\d+)+\b/i)?.[0] ?? (this.lastObject?.includes("/") ? this.lastObject : undefined)
+				const live = chosen ? undefined : await stage().readScene(path)
 				if (gen !== this.runGen) return cancelled
-				const key = JSON.stringify(call)
-				const repeat = previous.some(prior => JSON.stringify(prior) === key)
-				const kept = call.kind === "clarify" && call.kept
-				if ((call.kind === "finish" && previous.length) || repeat || kept) {
-					if (kept) result = { ok: true, ms: 0, text: call.text ?? "Kept current settings." }
-					const next = remaining.shift()
-					if (!next || !result?.ok) break
-					showResult()
-					result = undefined
-					prompt = next
-					start = executed.length
-					answers.clear()
-					visitorChoice = undefined
-					ranked.clear()
-					continue
-				}
-				if (call.kind === "clarify" || call.kind === "finish") {
-					const lastResult = result
-					showResult()
-					result = { ok: true, ms: 0, text: (call.kind === "clarify" && call.text) || (zh ? "你想操作哪个设备、去哪个位置，或了解哪个项目？" : "Which station, view, or project would you like me to work with?") }
-					if (call.kind === "clarify" && call.choice) {
-						const { label, options, titles } = call.choice
-						const shortlist = ranked.get(label)?.filter(option => options.includes(option))
-						const suggestions = shortlist?.length && !call.choice.preserveOrder ? [...new Set([...shortlist, ...options])] : options
-						const display = suggestions.map(option => titles?.[options.indexOf(option)] ?? option)
-						result.choices = display
-						this.pendingChoice = { label, options: suggestions, titles: display, question: result.text, prompt, remaining, start,
-							history, observations, executed, answers, lastResult }
-					}
+				const edit = live?.nodes && await planEdit(prompt, live.nodes, this.lastObject, decode, async (text, samples) => {
+					const options = Object.entries(samples).map(([id, pair]) => ({ id, title: id, examples: pair[Number(zh)].split(" / ") }))
+					return (await infer("Reading scene objects", options, text)).text
+				})
+				if (gen !== this.runGen) return cancelled
+				const call: Operation = edit && edit !== "keep" ? { kind: "scene", action: { type: "edit", edit } }
+					: await nextPlaygroundAction(skill.content, this.portfolio, prompt, infer,
+						edit === "keep" ? "keep" : chosen, index === 0 ? pending?.options : undefined)
+				if (gen !== this.runGen) return cancelled
+				if (call.kind === "clarify") {
+					this.pendingChoice = { prompt, remaining: parts.slice(index + 1), options: call.options }
+					result = { ok: true, ms: 0, text: call.text, choices: call.options.map(option => option.title) }
 					break
 				}
-				showResult()
-				const name = call.kind === "scene" ? "scene." + call.action.type : call.kind === "read" ? "portfolio." + call.request.command : call.kind
-				if (!(await this.gateStep(name, gen))) return cancelled
-				notice("↳ " + name, "tool")
-				if (call.kind === "read") {
-					const request = { ...call.request, language: zh ? "zh" as const : undefined }
-					result = { ...await this.portfolioTool(request, gen, iteration), request }
+				if (call.kind === "reply") {
+					result = { ok: true, ms: 0, text: call.text }
 				} else {
-					result = await this.playgroundTool(call, stage(), prompt, gen, iteration)
+					const name = call.kind === "scene" ? sceneToolName(call.action) : call.kind === "read" ? "portfolio." + call.request.command : call.kind
+					if (!(await this.gateStep(name, gen))) return cancelled
+					notice("↳ " + name)
+					if (call.kind === "read") {
+						const request = { ...call.request, language: zh ? "zh" as const : undefined }
+						result = { ...await this.portfolioTool(request, gen, iteration), request }
+					} else {
+						result = await this.playgroundTool(call, stage(), prompt, gen, iteration)
+					}
 				}
 				if (gen !== this.runGen) return cancelled
-				executed.push(call)
-				observations.push(key + (result.ok ? " OK: " : " ERROR: ") + result.text)
-				answers = new Map()
-				visitorChoice = undefined
-				ranked.clear()
-				if (!result.ok) break
-				if (result.link) {
-					if (remaining.length) result.text += zh ? "\n请在此链接操作后继续下一项。" : "\nContinue with the next request after this handoff."
-					break
-				}
-			}
-			if (executed.length === 5 && !result?.link && result) {
-				result = { ...result, text: result.text + (zh ? "\n已达到本轮工具调用上限。可以继续发下一条指令。" : "\nTool-call limit reached for this turn.") }
+				if (!result.ok || index === parts.length - 1) break
+				notice(result)
 			}
 		} catch (err) {
 			if (gen !== this.runGen) return cancelled
-			showResult()
 			result = { ok: false, ms: 0, text: err instanceof Error ? err.message : "The local planner could not complete this turn." }
 		}
 		if (gen !== this.runGen) return cancelled
-		result ??= { ok: false, ms: 0, text: /\p{Script=Han}/u.test(prompt) ? "本轮没有执行工具。" : "No tool ran this turn." }
-		if (observations.length > previousObservationCount) this.contextMessages.push("tools: " + observations.slice(previousObservationCount).join("\n").slice(-2400))
 		this.finishTurn(result, "Playground", iteration)
 		return result
 	}
 
-	private async playgroundTool(call: Exclude<Operation, {kind: "read"}>, stage: CommandStage, prompt: string, gen: number, iteration: number): Promise<PortfolioResult> {
+	private async playgroundTool(call: Exclude<Operation, {kind: "read"}>, stage: ScenePort, prompt: string, gen: number, iteration: number): Promise<PortfolioResult> {
 		if (call.kind === "scene") {
 			const start = performance.now()
-			return this.traceTool("scene", "scene." + call.action.type, JSON.stringify(call.action), iteration, gen, async () => {
-				const { ok, text } = stage.executeScene(call.action)
+			return this.traceTool("scene", sceneToolName(call.action), JSON.stringify(call.action), iteration, gen, async () => {
+				const { ok, text, scene } = await stage.executeScene(call.action)
+				if (ok && gen === this.runGen && call.action.type === "edit") {
+					const edit = call.action.edit
+					if ("id" in edit) this.lastObject = edit.id
+					if (edit.op === "remove" || (edit.op === "undo" && !scene.nodes?.some(node => node.id === this.lastObject))) this.lastObject = undefined
+				}
 				return { ok, text, ms: performance.now() - start }
 			})
 		}
@@ -442,7 +365,9 @@ export class AgentSimulator {
 		}
 		if (call.kind === "calculate") {
 			const valid = (s: string) => s.length <= 120 && /^[\s\d.()+*/%\-]+$/.test(s) && /\d/.test(s) && !/\/\*|\/\//.test(s)
-			let expression = prompt.trim()
+			const fragments = prompt.match(/[\d.()+*/%\-][\s\d.()+*/%\-]*/g)?.filter(part => /\d/.test(part))
+			const numeric = fragments?.length === 1 ? fragments[0].trim() : ""
+			let expression = /\d\s*[-+*/%]/.test(numeric) ? numeric : prompt.trim()
 			if (!valid(expression)) {
 				const response = await this.runReasonStep(iteration, "Read arithmetic expression", "Return only the numeric expression, using numbers, arithmetic operators and parentheses.", prompt, 38, gen)
 				if (!response || gen !== this.runGen) return cancelled
@@ -630,7 +555,7 @@ export class AgentSimulator {
 		const turnMs = performance.now() - this.turnStartedAt
 		const current = this.events.slice(this.events.map(e => e.phase).lastIndexOf("intake"))
 		const receipt = current.filter(e => e.phase === "observe" && e.badge === "RESULT" && Boolean(e.isError) === !result.ok).at(-1)
-		const operation = receipt?.title ?? current.filter(e => e.phase === "reason").at(-1)?.title ?? source
+		const operation = receipt?.title ?? (result.ok ? "Local reply" : "Request failed")
 		const outcome = result.projects ? operation + " · " + result.projects.length + " projects" : operation
 		this.contextMessages.push(`assistant: ${result.text}`)
 		this.pushEvent({
@@ -655,21 +580,27 @@ export class AgentSimulator {
 		})
 	}
 
-	public resetThread(): void {
+	public cancelTurn(): void {
+		if (this.running && this.contextMessages.at(-1)?.startsWith("user: ")) this.contextMessages.pop()
 		this.pendingChoice = null
 		this.modelClient.cancelPending()
-		this.portfolio = { projects: [], selected: null }
 		this.cancelWaiters()
 		this.runGen++
 		this.events = []
 		this.replaySourceEvents = []
 		this.eventSeq = 1
-		this.contextMessages = []
 		this.currentPrompt = ""
 		this.running = false
 		this.replaying = false
 		this.completed = false
 		this.dirty = true
+	}
+
+	public resetThread(): void {
+		this.cancelTurn()
+		this.lastObject = undefined
+		this.portfolio = { projects: [], selected: null }
+		this.contextMessages = []
 	}
 
 	public dismissPendingChoice(): void {

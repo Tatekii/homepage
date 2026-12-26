@@ -23,7 +23,7 @@ export class SequenceStage implements CommandStage {
 
 	constructor(
 		private readonly container: HTMLElement,
-		private readonly simulator: AgentSimulator,
+		private readonly simulator: Pick<AgentSimulator, "consumeDirty" | "getSnapshot">,
 		private readonly callbacks: StageCallbacks = {},
 	) {
 		const ctx = this.canvas.getContext("2d")

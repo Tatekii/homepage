@@ -204,6 +204,9 @@ export function buildGalleryWalls(probe: THREE.CubeCamera, readout: THREE.Textur
 	}
 	for (const [material, parts] of batches) {
 		const mesh = new THREE.Mesh(mergeGeometries(parts)!, material)
+		if (material === diffuser) mesh.name = "gallery-windows"
+		if (material === ribbonInk) mesh.name = "gallery-display"
+		if (material === lampGlass) mesh.name = "gallery-lamps"
 		if (material !== coating && material !== spill && material !== ribbonInk) mesh.layers.enable(GLAZING_REFLECTION_LAYER)
 		wall.add(mesh)
 		for (const geometry of parts) geometry.dispose()
@@ -211,6 +214,10 @@ export function buildGalleryWalls(probe: THREE.CubeCamera, readout: THREE.Textur
 	wall.add(upperWallReturn(length, 8.30))
 	const left = wall
 	const right = wall.clone()
+	for (const [group, side] of [[left, "left"], [right, "right"]] as const) {
+		group.name = `room-wall-${side}`
+		for (const child of group.children) if (child.name) child.name += `-${side}`
+	}
 	left.position.set(-9.30, 0, (rear + front) / 2)
 	right.position.set(9.30, 0, (rear + front) / 2)
 	left.rotation.y = Math.PI / 2

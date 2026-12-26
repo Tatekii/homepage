@@ -160,7 +160,7 @@ function stationInfo(role: MagiRole, r: Reading) {
 	const candidates = model.work?.unit === "candidates" || (!model.work && last?.evaluatedOptions !== undefined)
 	const observed = model.work?.generated ?? last?.evaluatedOptions ?? last?.generatedTokens
 	if (observed !== undefined) {
-		const compact = observed + (candidates ? " SCORED" : " TOKENS")
+		const compact = observed + (candidates ? (model.work ? " INDEXED" : " SCORED") : " TOKENS")
 		const timing = last?.latencyMs === undefined ? "" : "  ·  " + Math.round(last.latencyMs) + " ms"
 		return {
 			unit: candidates ? "CANDIDATES" : "OUTPUT TOKENS", value: String(observed), compact,

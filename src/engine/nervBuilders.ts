@@ -220,8 +220,10 @@ function makeDialPlate(toonMap: THREE.DataTexture): THREE.Material {
 	return new THREE.MeshToonMaterial({ map, gradientMap: toonMap })
 }
 
+const sideName = (x: number) => x < 0 ? "left" : "right"
+
 /** Beveled sheet metal around an actual through-cut, with glass behind the inner lip. */
-function rackScreen(width: number, glassMaterial: THREE.Material, metal: THREE.Material): THREE.Mesh {
+function rackScreen(name: string, width: number, glassMaterial: THREE.Material, metal: THREE.Material): THREE.Mesh {
 	const height = width * 232 / 576
 	const rim = width * 0.042, x = width / 2 + rim, y = height / 2 + rim
 	const profile = new THREE.Shape()
@@ -239,6 +241,7 @@ function rackScreen(width: number, glassMaterial: THREE.Material, metal: THREE.M
 		depth, bevelThickness: rim * 0.13, bevelSize: rim * 0.13, bevelSegments: 1,
 	}), metal)
 	const pane = new THREE.Mesh(new THREE.PlaneGeometry(width, height), glassMaterial)
+	pane.name = name
 	pane.position.z = depth * 0.87
 	panel.add(pane)
 	// The back closes the recess for views from the galleries and the bridge.
@@ -257,7 +260,7 @@ export function buildMagiMonolith(
 ): THREE.Group {
 	const group = new THREE.Group()
 	const spec = MAGI_UNITS[role]
-	group.name = `MAGI ${spec.number} · ${spec.name}`
+	group.name = `magi-${spec.number}`
 	// Build at deck scale so that printed type and instrument glass keep their true proportions.
 	const footprint: [number, number][] = [
 		[-0.36, 0.96], [0.36, 0.96], [0.46, 0.84], [0.46, -0.84],
@@ -269,6 +272,7 @@ export function buildMagiMonolith(
 	const gasket = makeChamferedSlab(footprint, 0.024, 0x39343d, toonMap, 0)
 	gasket.position.y = 1.021
 	const cap = makeChamferedSlab(footprint, 0.08, 0xa42632, toonMap, 0.018)
+	cap.name = `${group.name}-lid`
 	cap.position.y = 1.046
 	group.add(plinth, body, gasket, cap)
 
@@ -282,9 +286,10 @@ export function buildMagiMonolith(
 	const screenAspect = 576 / 232
 
 	// Each aperture has its own bezel and a full set of UVs. Only its glass emits light.
-	function instrumentFace(width: number, height: number, material: THREE.Material) {
+	function instrumentFace(name: string, width: number, height: number, material: THREE.Material) {
 		const frame = new THREE.Mesh(new THREE.BoxGeometry(width + 0.026, height + 0.026, 0.015), bezel)
 		const glass = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material)
+		glass.name = `${group.name}-${name}`
 		glass.position.z = 0.008
 		frame.add(glass)
 		return frame
@@ -295,6 +300,7 @@ export function buildMagiMonolith(
 		[-0.478, 0, -Math.PI / 2, 1.62], [0, -0.978, Math.PI, 0.685],
 	] as const) {
 		const side = x !== 0
+		const face = side ? sideName(x) : z > 0 ? "front" : "rear"
 		const door = new THREE.Mesh(new THREE.BoxGeometry(width, 0.85, 0.015), finish)
 		door.position.set(x, 0.555, z)
 		door.rotation.y = yaw
@@ -306,9 +312,9 @@ export function buildMagiMonolith(
 
 		const screenWidth = side ? 0.74 : 0.524
 		const screenX = x < 0 ? 0.415 : 0.292
-		const screen = instrumentFace(screenWidth, screenWidth / screenAspect, indicator.screenMaterial)
+		const screen = instrumentFace(`display-${face}`, screenWidth, screenWidth / screenAspect, indicator.screenMaterial)
 		screen.position.set(side ? screenX : 0, side ? 0.017 : 0.187, 0.012)
-		const tubes = instrumentFace(side ? 0.66 : 0.46, side ? 0.135 : 0.094, indicator.material)
+		const tubes = instrumentFace(`tubes-${face}`, side ? 0.66 : 0.46, side ? 0.135 : 0.094, indicator.material)
 		tubes.position.set(screen.position.x, side ? -0.194 : -0.02, 0.012)
 		door.add(screen, tubes)
 		if (side) {
@@ -359,9 +365,9 @@ export function buildMagiMonolith(
 	const dial = new THREE.Group()
 	dial.rotation.set(tilt - Math.PI / 2, Math.PI, 0, "YXZ")
 	dial.position.set(0, 1.16 + rise / 2, 0.633)
-	const repeater = instrumentFace(repeaterWidth, screenHeight, indicator.screenMaterial)
+	const repeater = instrumentFace("display-top", repeaterWidth, screenHeight, indicator.screenMaterial)
 	repeater.position.y = (tubeHeight + gap) / 2
-	const tubes = instrumentFace(0.48, tubeHeight, indicator.material)
+	const tubes = instrumentFace("tubes-top", 0.48, tubeHeight, indicator.material)
 	tubes.position.y = -(screenHeight + gap) / 2
 	dial.add(repeater, tubes)
 	group.add(wedge, dial)
@@ -454,6 +460,7 @@ function fitBlocks(geometry: THREE.BoxGeometry) {
 /** Open bridge above three independently supported analysis balconies. */
 export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Record<MagiRole, MagiIndicator>, crew: CommandCrew, lift: BridgeLift, chart: THREE.Texture): THREE.Group {
 	const tower = new THREE.Group()
+	tower.name = "command-tower"
 	const keys = makeControlKeys(toonMap)
 	const armour = makeArmourTexture()
 	const lamp = new THREE.MeshBasicMaterial({ color: 0xffbd7c })
@@ -652,6 +659,7 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 		block(hatch, dark, [0, 0.62, 0.28], [0.24, 0.13, 0.057])
 	}
 	const bridge = balcony(1.95, 1.8, 0.50, "bridge")
+	bridge.name = "bridge"
 	bridge.position.set(0, 6.17, -1.05)
 	// Each stair is one closed stepped section with a solid cheek on either side.
 	// Distances are measured away from the upper landing, towards the bow (+Z).
@@ -683,6 +691,7 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 		[1.03, 0.48], [0.87, 0.64], [-0.87, 0.64], [-1.03, 0.48],
 	]
 	const table = new THREE.Group()
+	table.name = "chart-table"
 	table.position.set(0, 0, 1.28)
 	for (const x of [-0.56, 0.56]) {
 		block(table, dark, [x, 0.08, 0], [0.32, 0.10, 0.74])
@@ -694,6 +703,7 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 	block(table, dark, [0, 0.333, 0], [1.64, 0.013, 0.89])
 	const glass = new THREE.Mesh(new THREE.PlaneGeometry(1.59, 0.84),
 		new THREE.MeshBasicMaterial({ map: chart }))
+	glass.name = "chart-display"
 	// The aft command position reads the shared diagram looking forward along +Z.
 	glass.rotation.set(-Math.PI / 2, 0, Math.PI)
 	glass.position.y = 0.343
@@ -716,6 +726,7 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 
 	// Raised watch position at the rear of the bridge.
 	const watch = balcony(0.69, 0.70, 0.72, "watch", 4)
+	watch.name = "watch-deck"
 	watch.position.set(0, 0.72, -1.38)
 	// Inboard repeaters flank the open landing and face the officer from either side.
 	for (const side of [-1, 1]) {
@@ -723,7 +734,7 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 		handset.position.set(side * 0.55, 0.25, 0.48)
 		handset.rotation.y = -side * 1.78
 		block(handset, frame, [0, -0.10, 0], [0.17, 0.23, 0.21])
-		const panel = rackScreen(0.272, (side < 0 ? instruments.model : instruments.context).screenMaterial, dark)
+		const panel = rackScreen(`watch-display-${sideName(side)}`, 0.272, (side < 0 ? instruments.model : instruments.context).screenMaterial, dark)
 		panel.rotation.x = -0.97
 		handset.add(panel)
 		const pad = keys.clone()
@@ -757,7 +768,7 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 			0.099, 0xa8a4b2, toonMap, 0.018)
 		wing.position.set(x, 0.20, -0.51)
 		wing.rotation.y = x * 0.28
-		const housing = rackScreen(0.65, (x < 0 ? instruments.model : instruments.tools).screenMaterial, dark)
+		const housing = rackScreen(`bridge-display-${sideName(x)}`, 0.65, (x < 0 ? instruments.model : instruments.tools).screenMaterial, dark)
 		housing.rotation.x = -1.16
 		housing.position.set(0, 0.155, -0.044)
 		wing.add(housing)
@@ -795,6 +806,7 @@ export function buildCommandTower(toonMap: THREE.DataTexture, instruments: Recor
 		pedestal.scale.set(1.15, 1, 1.04)
 		tower.add(pedestal)
 		const deck = balcony(1.36, 1.14, 0.48, "analysis", station.gapEdge)
+		deck.name = `analysis-desk-${MAGI_UNITS[station.role].number}`
 		deck.position.set(station.x, station.floor, station.z)
 		const unit = buildMagiMonolith(station.role, toonMap, instruments[station.role], keys)
 		unit.position.z = -0.24
@@ -820,6 +832,7 @@ export function buildViceConsoleBay(
 	meters: DeskMeters,
 ): THREE.Group {
 	const bay = new THREE.Group()
+	bay.name = `vice-bay-${sideName(bx)}`
 	bay.position.set(bx, 0.02, bz)
 
 	// A deep, chamfered bay terminates each gallery. Its console faces the tower.
@@ -897,7 +910,7 @@ export function buildViceConsoleBay(
 		const x = (i - 1) * 1.48
 		const yaw = Math.atan2(x, bridgeDistance)
 		const station = new THREE.Group()
-		station.name = `${bx < 0 ? "Port" : "Starboard"} · ${MAGI_UNITS[role].name}`
+		station.name = `station-${sideName(bx)}-${i + 1}`
 		station.position.x = x
 		station.rotation.y = yaw
 		row.add(station)
@@ -921,7 +934,7 @@ export function buildViceConsoleBay(
 		dash.rotation.x = -0.20
 		station.add(dash)
 		block(dash, chassis, [0, 0, -0.044], [1.15, 0.425, 0.112]).castShadow = true
-		const main = rackScreen(0.80, indicator.screenMaterial, graphite)
+		const main = rackScreen(`${station.name}-display`, 0.80, indicator.screenMaterial, graphite)
 		main.position.set(0, 0, 0.013)
 		dash.add(main)
 		block(dash, graphite, [-0.497, 0, 0.030], [0.125, 0.16, 0.034])
@@ -973,7 +986,7 @@ export function buildViceConsoleBay(
 		}
 		const neighbor = instruments[roles[(i + 1) % roles.length]]
 		for (const [index, repeater] of [indicator, neighbor].entries()) {
-			const panel = rackScreen(0.496, repeater.screenMaterial, chassis)
+			const panel = rackScreen(`${station.name}-repeater-${index + 1}`, 0.496, repeater.screenMaterial, chassis)
 			panel.position.set((index - 0.5) * 0.555, 0, -0.003)
 			repeaters.add(panel)
 		}
@@ -1012,12 +1025,14 @@ export function buildViceConsoleBay(
  */
 export function buildCommandBasin(toonMap: THREE.DataTexture): THREE.Group {
 	const env = new THREE.Group()
+	env.name = "command-basin"
 
 	const floor = new THREE.Mesh(
 		new THREE.PlaneGeometry(52, 52),
 		new THREE.MeshBasicMaterial({ map: makeCommandFloorTexture() }),
 	)
 	floor.rotation.x = -Math.PI * 0.5
+	floor.name = "floor"
 	floor.position.y = -0.52
 	env.add(floor)
 
@@ -1063,8 +1078,11 @@ export function buildCommandBasin(toonMap: THREE.DataTexture): THREE.Group {
 	concrete.receiveShadow = true
 	const lenses = new THREE.Mesh(mergeGeometries(lamps)!, new THREE.MeshBasicMaterial({ vertexColors: true }))
 	for (const mesh of [concrete, lenses]) {
+		const label = mesh === concrete ? "walkway" : "walkway-lamps"
+		mesh.name = `${label}-right`
 		env.add(mesh)
 		const opposite = mesh.clone()
+		opposite.name = `${label}-left`
 		opposite.scale.x = -1
 		env.add(opposite)
 	}

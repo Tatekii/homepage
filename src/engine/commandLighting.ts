@@ -23,8 +23,10 @@ export class CommandLighting {
 	}
 
 	constructor(scene: THREE.Scene, private readonly walls: PerimeterWalls) {
+		this.ambient.name = "ambient-light"
 		scene.add(this.ambient)
 		const key = this.key
+		key.name = "key-light"
 		key.position.set(7, 13, 6)
 		key.castShadow = true
 		key.shadow.mapSize.set(1024, 1024)
@@ -32,6 +34,7 @@ export class CommandLighting {
 		key.shadow.camera.updateProjectionMatrix()
 		key.shadow.normalBias = 0.025
 		const rim = new THREE.DirectionalLight(0x8199f5, 0.96)
+		rim.name = "rim-light"
 		rim.position.set(5, 7, -12)
 		scene.add(key, rim)
 
@@ -72,15 +75,16 @@ export class CommandLighting {
 		spill.position.set(0, 5.74, -8.12)
 		spill.scale.set(1.86 * 1.6, 2.2, 1)
 		const light = new THREE.PointLight(0x8ab6cd, 1, 4.2, 2)
+		light.name = "chart-light"
 		light.position.set(0, 6.39, -8.60)
 		scene.add(diffuser, spill, light)
 	}
 
 	updateCutaway(cameraX: number, cameraZ = 0): void {
 		const { leftWall, rightWall, rearWall, frontWall } = this.walls
-		leftWall.visible = cameraX > leftWall.position.x
-		rightWall.visible = cameraX < rightWall.position.x
-		rearWall.visible = cameraZ > rearWall.position.z
-		frontWall.visible = cameraZ < frontWall.position.z
+		leftWall.visible = !leftWall.userData.hiddenByAgent && cameraX > leftWall.position.x
+		rightWall.visible = !rightWall.userData.hiddenByAgent && cameraX < rightWall.position.x
+		rearWall.visible = !rearWall.userData.hiddenByAgent && cameraZ > rearWall.position.z
+		frontWall.visible = !frontWall.userData.hiddenByAgent && cameraZ < frontWall.position.z
 	}
 }

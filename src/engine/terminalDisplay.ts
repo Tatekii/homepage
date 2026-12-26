@@ -50,7 +50,7 @@ export function drawTerminal(ctx: CanvasRenderingContext2D, screen: TerminalScre
 		ctx.fillStyle = "#22392f"
 		ctx.fillRect(rail, 82, 2, h - 175)
 		if (work) {
-			print(work.unit === "candidates" ? "OPTIONS SCORED" : "TOKENS GENERATED", side, 117, 'bold 24px ' + condensed, amber, sideWidth)
+			print(work.unit === "candidates" ? "OPTIONS INDEXED" : "TOKENS GENERATED", side, 117, 'bold 24px ' + condensed, amber, sideWidth)
 			print(work.generated + " / " + work.limit, side, 164, 'bold 36px ' + mono, green, sideWidth)
 		} else {
 			print("SANDBOX SELF-TEST", side, 117, 'bold 24px ' + condensed, amber, sideWidth)

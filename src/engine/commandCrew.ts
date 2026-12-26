@@ -190,6 +190,7 @@ type Activity = "observe" | "operate" | "report" | "listen"
 interface Figure {
 	duty: Duty
 	task: LoopPhase
+	post: THREE.Group
 	person: THREE.Group
 	torso: THREE.Mesh
 	head: THREE.Mesh
@@ -257,9 +258,14 @@ export class CommandCrew {
 
 	post(parent: THREE.Group, x: number, floor: number, z: number, yaw: number, duty: Duty, task: LoopPhase, patrol: readonly Stop[] = []): void {
 		const operator = this.operators[this.figures.length % this.operators.length]
+		// The editable post carries the entire patrol. Animation runs in its local space.
+		const post = new THREE.Group()
+		const number = this.figures.filter(f => f.duty === duty).length + 1
+		post.name = `crew-${duty}-${number}`
+		post.position.set(x, floor, z)
+		parent.add(post)
 		const person = new THREE.Group()
-		person.name = `crew-${duty}`
-		person.position.set(x, floor, z)
+		post.add(person)
 		person.rotation.y = yaw
 		const seated = duty === "console"
 		const legs: THREE.Mesh[] = []
@@ -296,9 +302,9 @@ export class CommandCrew {
 			left.rotation.x = right.rotation.x = duty === "watch" ? -0.42 : 0.28
 		}
 		torso.add(head, left, right)
-		parent.add(person)
+		const route: Stop[] = [[0, 0], ...patrol.map(([px, pz]): Stop => [px - x, pz - z])]
 		this.figures.push({
-			duty, task, person, torso, head, left, right, legs, yaw, route: [[x, z], ...patrol], stop: 0, direction: 0,
+			duty, task, post, person, torso, head, left, right, legs, yaw, route, stop: 0, direction: 0,
 			activity: duty === "watch" ? "observe" : "operate", pose: duty === "watch" ? "observe" : "operate", remaining: between(0.6, 3.7),
 			clock: between(0, 20), tempo: between(0.85, 1.2), stride: 0, pace: 0,
 		})
@@ -319,8 +325,8 @@ export class CommandCrew {
 			let nearest: Figure | undefined
 			let distance = 2.1
 			for (const peer of this.figures) {
-				if (peer === f || peer.person.parent !== f.person.parent || peer.direction || peer.stop !== 0 || onDuty(peer, phase) || peer.partner || this.orders[peer.duty] !== "auto") continue
-				const d = peer.person.position.distanceTo(f.person.position)
+				if (peer === f || peer.post.parent !== f.post.parent || peer.direction || peer.stop !== 0 || onDuty(peer, phase) || peer.partner || this.orders[peer.duty] !== "auto") continue
+				const d = peer.post.position.distanceTo(f.post.position)
 				if (d < distance) { nearest = peer; distance = d }
 			}
 			if (nearest) {
@@ -411,8 +417,8 @@ export class CommandCrew {
 			let look = Math.sin(t * 0.72) * (activity === "observe" ? 0.60 : 0.12)
 			let facing = f.yaw
 			if (peer) {
-				const dx = peer.person.position.x - f.person.position.x, dz = peer.person.position.z - f.person.position.z
-				const yaw = Math.atan2(-dx, -dz)
+				const dx = peer.post.position.x - f.post.position.x, dz = peer.post.position.z - f.post.position.z
+				const yaw = Math.atan2(-dx, -dz) - f.post.rotation.y
 				const reach = seated ? 0.23 : 0.65
 				facing += THREE.MathUtils.clamp(angleDifference(yaw, f.yaw), -reach, reach)
 				look = THREE.MathUtils.clamp(angleDifference(yaw, facing), -0.91, 0.91)

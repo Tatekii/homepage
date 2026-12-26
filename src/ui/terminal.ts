@@ -18,6 +18,10 @@ export class CommandTerminal {
 	private readonly input: HTMLInputElement
 	private readonly prompt: HTMLButtonElement
 	private readonly submit: HTMLButtonElement
+	private readonly stop: HTMLButtonElement
+	private readonly unqueue: HTMLButtonElement
+	private readonly elapsed: HTMLElement
+	private timer?: number
 	private readonly bootMessage: HTMLElement
 	private readonly retry: HTMLButtonElement
 	private readonly status: HTMLElement
@@ -45,12 +49,15 @@ export class CommandTerminal {
 					</button>
 					<span class="command-rule" aria-hidden="true"></span>
 					<span class="command-state"><span class="command-reading" role="status">${this.signalLabel}</span></span><span class="command-meter" role="progressbar" aria-label="Current operation progress" aria-valuemin="0" aria-valuemax="100" hidden></span>
+					<span class="command-elapsed" aria-hidden="true" hidden></span>
 				</div>
 				<div id="command-output" class="command-output" role="log" aria-label="Conversation history" aria-live="polite" aria-relevant="additions" tabindex="0" hidden inert></div>
 				<form class="command-line" aria-label="Command line" autocomplete="off">
 					<span class="input-glyph" aria-hidden="true"></span>
 					<span class="boot-message" role="status">${MODEL_LOADING_MESSAGE}</span>
 					<input class="command-input" type="text" aria-label="Ask a question or enter a command" aria-describedby="command-hint" placeholder="${firstQuestion}" spellcheck="false" autocapitalize="off" autocorrect="off" enterkeyhint="go" disabled hidden>
+					<button class="command-stop" type="button" aria-label="Stop current request" title="Stop current request" hidden>Stop</button>
+					<button class="command-unqueue" type="button" aria-label="Remove next request from queue" title="Remove next request from queue" hidden>Queued ×</button>
 					<button class="command-submit" type="submit" aria-label="Send" title="Send" disabled>
 						<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M18 5v6a2 2 0 0 1-2 2H6m4-4-4 4 4 4"/></svg>
 					</button>
@@ -62,18 +69,32 @@ export class CommandTerminal {
 		this.input = root.querySelector<HTMLInputElement>(".command-input")!
 		this.prompt = root.querySelector<HTMLButtonElement>(".command-prompt")!
 		this.submit = root.querySelector<HTMLButtonElement>(".command-submit")!
+		this.stop = root.querySelector<HTMLButtonElement>(".command-stop")!
+		this.unqueue = root.querySelector<HTMLButtonElement>(".command-unqueue")!
+		this.elapsed = root.querySelector<HTMLElement>(".command-elapsed")!
 		this.bootMessage = root.querySelector<HTMLElement>(".boot-message")!
 		this.retry = root.querySelector<HTMLButtonElement>(".command-retry")!
 		this.status = root.querySelector<HTMLElement>(".command-reading")!
 		this.meter = root.querySelector<HTMLElement>(".command-meter")!
 		const options = { signal: this.listeners.signal }
 		this.retry.addEventListener("click", retryStartup, options)
+		this.stop.addEventListener("click", () => {
+			execute("/stop")
+			this.focus()
+		}, options)
+		this.unqueue.addEventListener("click", () => {
+			this.syncSubmit()
+			this.focus()
+		}, options)
 		this.output.addEventListener("click", event => {
 			if (this.input.disabled) return
 			const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>(".command-choice") : null
 			if (!button || !this.choices?.group.contains(button)) return
+			const draft = this.input.value
 			this.input.value = button.value
 			this.input.form!.requestSubmit()
+			this.input.value = draft
+			this.syncSubmit()
 			if (event.detail === 0) this.focus()
 		}, options)
 		this.prompt.addEventListener("click", () => {
@@ -112,6 +133,13 @@ export class CommandTerminal {
 			if (this.input.disabled) return
 			const line = this.input.value.trim()
 			if (!line || this.composing || this.imeKey) return
+			// A pending request stays in the editable input until it can actually run.
+			if (this.timer !== undefined && !["/stop", "/cancel", "cancel", "/status", "/trace", "/help", "?"].includes(line.toLowerCase())) {
+				this.unqueue.hidden = false
+				this.submit.hidden = true
+				this.showOutput()
+				return
+			}
 			const choices = this.choices
 			this.dismissChoices()
 			if (this.history.at(-1) !== line) this.history.push(line)
@@ -127,6 +155,30 @@ export class CommandTerminal {
 			if (choices && index >= 0) choices.select(index)
 			else execute(line)
 		}, options)
+	}
+
+	beginTurn(): void {
+		const started = performance.now()
+		const tick = () => { this.elapsed.textContent = ((performance.now() - started) / 1000).toFixed(1) + " s" }
+		tick()
+		this.timer = window.setInterval(tick, 200)
+		this.stop.hidden = this.elapsed.hidden = false
+		this.input.placeholder = "Type your next request…"
+		this.submit.title = "Send next"
+		this.submit.setAttribute("aria-label", this.submit.title)
+		this.setSignal("running", "Reading request")
+	}
+
+	endTurn(continueWithDraft = false): void {
+		window.clearInterval(this.timer)
+		this.timer = undefined
+		this.stop.hidden = this.elapsed.hidden = true
+		this.submit.title = "Send"
+		this.submit.setAttribute("aria-label", this.submit.title)
+		if (!this.choices) this.input.placeholder = this.suggestion
+		const queued = !this.unqueue.hidden
+		this.syncSubmit()
+		if (queued && continueWithDraft && !this.input.disabled) this.input.form!.requestSubmit()
 	}
 
 	private showOutput(): void {
@@ -333,10 +385,12 @@ export class CommandTerminal {
 			this.screen = undefined
 		}
 		this.retry.hidden = !canRetry
-		this.submit.hidden = canRetry
+		this.submit.hidden = canRetry || !this.unqueue.hidden
 	}
 
 	private syncSubmit(): void {
+		this.unqueue.hidden = true
+		this.submit.hidden = !this.retry.hidden
 		this.submit.disabled = this.input.disabled || !this.input.value.trim()
 		this.screen = undefined
 	}
@@ -360,6 +414,7 @@ export class CommandTerminal {
 	}
 
 	dispose(): void {
+		window.clearInterval(this.timer)
 		this.dismissChoices()
 		this.listeners.abort()
 		this.root.replaceChildren()

@@ -158,6 +158,12 @@ html, body {
 	mask-image: repeating-linear-gradient(90deg, black 0 3px, transparent 3px 5px);
 }
 .command-meter::after { content: attr(aria-valuenow) "%"; }
+.command-elapsed {
+	flex-shrink: 0;
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	color: var(--ink);
+}
 @media (prefers-reduced-motion: no-preference) {
 	#terminal[data-signal="running"] .command-state::before { animation: activity 1.4s ease-in-out infinite alternate; }
 }
@@ -214,6 +220,24 @@ html, body {
 .command-submit:disabled { color: #a9ac9e; }
 .command-submit:enabled { background: rgb(218 148 82 / 13%); }
 .command-submit:enabled:hover { background: var(--amber); color: #181913; }
+.command-stop, .command-unqueue {
+	flex: none;
+	min-height: 42px;
+	padding-inline: 7px;
+	border: 0;
+	background: transparent;
+	color: var(--amber);
+}
+.command-stop::before {
+	content: "";
+	display: inline-block;
+	width: 9px;
+	height: 9px;
+	margin-right: 6px;
+	background: currentColor;
+}
+.command-unqueue { border-left: 1px solid var(--grid); color: var(--phosphor); }
+.command-stop:hover, .command-unqueue:hover { background: rgb(218 148 82 / 15%); }
 .command-startup { gap: 12px; min-height: 60px; padding: 12px 18px; color: var(--amber); }
 
 .command-output {
@@ -290,9 +314,18 @@ html, body {
 	.command-head { gap: 8px; padding-inline: 10px 15px; }
 	.command-line { gap: 9px; min-height: 48px; padding-inline: 13px 4px; }
 	.command-input { font-size: 16px; }
+	.command-stop, .command-unqueue { min-height: 44px; }
+	.command-stop:not([hidden]) ~ .command-submit:disabled { display: none; }
 	.command-output { max-height: min(35dvh, 17.5rem); padding: 12px; }
 	.command-choice, .command-choices summary, .command-link a { min-height: 44px; }
 	.command-choices summary { align-content: center; }
+}
+@media (max-width: 420px) {
+	#terminal[data-signal="running"] .command-head { gap: 6px; }
+	#terminal[data-signal="running"] .command-mark,
+	#terminal[data-signal="running"] .command-meter::before { display: none; }
+	#terminal[data-signal="running"] .command-state { letter-spacing: .035em; }
+	.command-stop, .command-unqueue { padding-inline: 4px; }
 }
 @media (max-height: 450px) {
 	#terminal { bottom: max(5px, env(safe-area-inset-bottom)); }
