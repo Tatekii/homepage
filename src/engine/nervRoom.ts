@@ -4,7 +4,7 @@ import { CommandCrew } from "./commandCrew"
 import { CommandDisplays } from "./commandDisplays"
 import { CommandLighting } from "./commandLighting"
 import { createTerminalGlass } from "./terminalGlass"
-import { buildGalleryWalls, GLAZING_REFLECTION_LAYER, upperWallReturn } from "./commandGalleryWalls"
+import { buildCeiling, buildGalleryWalls, GLAZING_REFLECTION_LAYER, upperWallReturn } from "./commandGalleryWalls"
 import { BridgeLift } from "./bridgeLift"
 import { createMagiIndicator, getMagiStates, MAGI_ROLES, type MagiRole, type MagiIndicator } from "./magiIndicators"
 import type { TraceSnapshot } from "../agent/AgentSimulator"
@@ -173,7 +173,7 @@ export class NervRoom {
 		displays.main.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy())
 		this.terminalGlass = createTerminalGlass(16.6, 6.8, displays.main)
 		const frontWall = buildFrontWall(cladding, this.terminalGlass)
-		this.scene.add(leftWall, rightWall, rearWall, frontWall)
+		this.scene.add(leftWall, rightWall, rearWall, frontWall, buildCeiling())
 		this.lighting = new CommandLighting(this.scene, { leftWall, rightWall, rearWall, frontWall })
 		this.lift = new BridgeLift(toonMap)
 		const tower = buildCommandTower(toonMap, this.instruments, this.crew, this.lift, displays.chart)

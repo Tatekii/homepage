@@ -86,7 +86,7 @@ Try `Call the elevator; report the current room state`. The agent reads the cont
 
 Try `Take me to the bridge`, then `zoom in` or `rotate left by 45 degrees`. Use `/trace` to inspect the calls and their measured durations. If a request needs more detail, you can answer the question or start a different request.
 
-Scroll or pinch for optical zoom. Drag to orbit or right-drag to pan within each shot’s limits. Tight close-ups such as `watch` allow zoom only. Use `/view` to find another angle. Click the physical bridge lift panel to call the car. Open a camera directly with a URL such as `/?view=vice-bay` or `/?view=bridge-deck`.
+Drag to look around, including from the captain’s seat and the `watch` close-up. The Manhattan street, Communications hall and Wunder bridge support full turns. Drag in the NERV `hall` or Wunder `panorama` to orbit the whole room. Right-drag or use two fingers to pan. Scroll or pinch to zoom. Close-ups keep the camera clear of crew and equipment. Select a view again to restore its framing. Click the physical bridge lift panel to call the car. Open a camera directly with a URL such as `/?view=vice-bay` or `/?view=bridge-deck`.
 
 The camera holds its position while idle. Ask the terminal to change viewpoints or move the camera manually. The scene respects reduced-motion preferences. When WebGL2 is unavailable, the instruments use Canvas2D and keep the same agent session.
 

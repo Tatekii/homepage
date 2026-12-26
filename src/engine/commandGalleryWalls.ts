@@ -33,6 +33,43 @@ export function upperWallReturn(width: number, bottom: number): THREE.Mesh {
 	return cove
 }
 
+// The underside meets the sloped wall returns. From the overhead view it is culled.
+export function buildCeiling() {
+	const canvas = document.createElement("canvas")
+	canvas.width = 1024
+	canvas.height = 1536
+	const ctx = canvas.getContext("2d")!
+	ctx.fillStyle = "#040710"
+	ctx.fillRect(0, 0, 1024, 1536)
+	for (let x = 0; x < 1024; x += 128) {
+		for (let y = 0; y < 1536; y += 128) {
+			ctx.fillStyle = "#090f20"
+			ctx.fillRect(x + 2, y + 2, 124, 124)
+			ctx.fillStyle = "#141c30"
+			ctx.fillRect(x + 2, y + 2, 124, 2)
+			if (x === 128 || x === 768) {
+				ctx.fillStyle = "#020611"
+				for (let i = 0; i < 11; i++) ctx.fillRect(x + 28, y + 20 + i * 8, 72, 4)
+			}
+			if (x === 256 || x === 640) {
+				ctx.shadowBlur = 18
+				ctx.shadowColor = "#405e9a"
+				ctx.fillStyle = "#48608a"
+				ctx.fillRect(x + 62, y + 15, 4, 98)
+				ctx.shadowBlur = 0
+			}
+		}
+	}
+	const map = new THREE.CanvasTexture(canvas)
+	map.colorSpace = THREE.SRGBColorSpace
+	const material = new THREE.MeshBasicMaterial({ map, fog: false })
+	material.addEventListener("dispose", () => map.dispose())
+	const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(17.16, length - 1.44), material)
+	ceiling.rotation.x = Math.PI / 2
+	ceiling.position.set(0, 11.9, (front + rear) / 2)
+	return ceiling
+}
+
 function paintedStrip(stops: [number, string][], glass: boolean): THREE.CanvasTexture {
 	const canvas = document.createElement("canvas")
 	canvas.width = 1536

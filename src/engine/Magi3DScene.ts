@@ -224,7 +224,7 @@ export class Magi3DScene implements CommandStage {
 		if (this.room instanceof NervRoom) this.room.updateView(this.camera)
 		this.room.updateTime(now / 1000, !this.reducedMotion.matches, dt)
 		if ("film" in this.room) {
-			this.room.film.render(this.renderer, this.room.scene, this.camera, this.active.view.id === "hotline")
+			this.room.film.render(this.renderer, this.room.scene, this.camera, this.active.view.id === "hotline" && this.atPreset())
 		} else this.renderer.render(this.room.scene, this.camera)
 	}
 

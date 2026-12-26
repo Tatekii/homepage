@@ -109,14 +109,14 @@ test("every camera keeps its calibrated eye through extreme zoom, resize and pre
 			controls.dollyIn(0)
 			assert.ok(camera.fov >= 8 && camera.fov < view.fov)
 			for (let i = 0; i < 8; i++) controls.dollyOut(0)
-			assert.ok(camera.fov >= view.fov && camera.fov <= view.fov * 1.23)
+			assert.ok(camera.fov >= view.fov && camera.fov <= Math.min(98, view.fov * (view.range[4] ?? 1.5)))
 			assert.ok(eye.distanceTo(camera.position) < 1e-6)
 			controls.rotateLeft(1) // Leave damping active when switching shots.
 		}
 	}
 })
 
-test("combined pan and orbit stay inside each set and on the same side of cutaway walls", () => {
+test("free look stays inside each set while exterior orbits clear the cutaway walls", () => {
 	const camera = new THREE.PerspectiveCamera()
 	const controls = new CameraControls(camera)
 	const walls = ({ x, z }) => [x < -9.3, x > 9.3, z < -14.65, z > 12]
@@ -136,9 +136,14 @@ test("combined pan and orbit stay inside each set and on the same side of cutawa
 			const { x, y, z } = camera.position
 			const turn = angleDelta(controls.getAzimuthalAngle(), heading.theta)
 			assert.ok(Math.abs(turn) <= THREE.MathUtils.degToRad(view.range[0]) + 1e-6)
-			assert.ok(controls.target.distanceTo(target) <= view.range[2] + 1e-6)
+			const drift = view.look ? camera.position.distanceTo(eye) : controls.target.distanceTo(target)
+			assert.ok(drift <= view.range[2] + 1e-6, location + "/" + id)
+			if (view.look) assert.ok(Math.abs(y - eye.y) <= view.range[3] + 1e-6)
 			assert.ok(y > 0.4, id)
-			if (location === "nerv") assert.deepEqual(walls(camera.position), walls(eye), id)
+			if (location === "nerv") {
+				if (view.look) assert.deepEqual(walls(camera.position), walls(eye), id)
+				else assert.ok(y > 12 || walls(camera.position).some(Boolean), id)
+			}
 			if (location === "wunder") assert.ok(Math.hypot(x, y - 3, z) < 20, id)
 			if (location === "control") assert.ok(z < 12.4 && Math.abs(x) < 7.5, id)
 			if (location === "resonant") assert.ok(Math.abs(x) < 12, id)
@@ -148,13 +153,48 @@ test("combined pan and orbit stay inside each set and on the same side of cutawa
 
 test("large turns stop on the requested side, including reverse shots across the angle seam", () => {
 	const controls = new CameraControls(new THREE.PerspectiveCamera())
-	for (const [location, id] of [["nerv", "reverse"], ["wunder", "panorama"], ["wunder", "watch"]]) {
+	for (const [location, id] of [["nerv", "reverse"], ["nerv", "vice-bay"], ["wunder", "watch"]]) {
 		const view = getCommandView(id, location)
 		controls.setView(view)
 		const limit = view.range[0]
 		assert.ok(Math.abs(controls.orbitBy(270) - limit) < 1e-6)
 		assert.ok(Math.abs(controls.orbitBy(140)) < 1e-6)
 		assert.ok(Math.abs(controls.orbitBy(-270) + limit * 2) < 1e-6)
+	}
+})
+
+test("open views keep turning through the angle seam and close-ups respond to a drag", () => {
+	const camera = new THREE.PerspectiveCamera()
+	const controls = new CameraControls(camera)
+	for (const [location, id] of [["resonant", "manhattan"], ["control", "communications"], ["wunder", "bridge-deck"],
+		["nerv", "hall"], ["wunder", "panorama"], ["wunder", "assembly"]]) {
+		const view = getCommandView(id, location)
+		controls.setView(view)
+		const eye = camera.position.clone(), initial = camera.quaternion.clone()
+		for (let i = 0; i < 24; i++) {
+			assert.equal(controls.orbitBy(15), 15)
+			if (view.look) assert.ok(camera.position.distanceTo(eye) < 1e-6)
+			if (i === 11) assert.ok(initial.angleTo(camera.quaternion) > 2)
+			if (location === "wunder") assert.ok(camera.position.z < 13.2, id)
+		}
+		assert.ok(camera.position.distanceTo(eye) < 1e-6)
+		assert.ok(initial.angleTo(camera.quaternion) < 1e-6)
+	}
+	for (const [location, id] of [["wunder", "watch"], ["wunder", "captain"], ["nerv", "consoles"], ["resonant", "relay"]]) {
+		const view = getCommandView(id, location)
+		controls.setView(view)
+		controls.resize(16 / 9)
+		const eye = camera.position.clone(), initial = camera.quaternion.clone()
+		controls.rotateLeft(2 * Math.PI * controls.rotateSpeed / 4)
+		for (let i = 0; i < 90; i++) controls.update()
+		assert.ok(initial.angleTo(camera.quaternion) > .32, id)
+		assert.ok(camera.position.distanceTo(eye) < 1e-6)
+		const direction = camera.quaternion.clone()
+		controls.dollyIn(.5)
+		controls.update()
+		assert.ok(camera.fov < view.fov && direction.angleTo(camera.quaternion) < 1e-6)
+		controls.setView(view)
+		assert.ok(initial.angleTo(camera.quaternion) < 1e-6)
 	}
 })
 
@@ -171,7 +211,7 @@ test("agent edits, focus and undo respect the current lens and restore the full 
 	const eye = camera.position.clone(), target = controls.target.clone()
 	for (const [field, value] of [["position", [1, 68, 89]], ["target", [-60, 7, 35]], ["fov", 110]]) {
 		graph.apply({ op: "set", id: "camera", field, value })
-		assert.ok(camera.position.z < 12.4 && controls.target.distanceTo(target) < 0.26)
+		assert.ok(camera.position.z < 12.4 && camera.position.distanceTo(eye) <= view.range[2] + 1e-6)
 		assert.ok(camera.fov <= view.fov * view.range[4])
 		graph.apply({ op: "undo" })
 		assert.ok(camera.position.distanceTo(eye) < 1e-6 && controls.target.distanceTo(target) < 1e-6)
@@ -180,7 +220,13 @@ test("agent edits, focus and undo respect the current lens and restore the full 
 	assert.ok(camera.fov < view.fov && camera.position.distanceTo(eye) < 1e-6)
 	graph.apply({ op: "undo" })
 	assert.equal(camera.fov, view.fov)
-	panel.position.z = 20
+	// A point behind the starting eye is now reachable without crossing the rear wall.
+	panel.position.z = 12.3
+	panel.position.y = eye.y
+	graph.apply({ op: "focus", id: "panel" })
+	assert.ok(camera.getWorldDirection(new THREE.Vector3()).z > .99)
+	graph.apply({ op: "undo" })
+	panel.position.z = eye.z + camera.far + 10
 	assert.throws(() => graph.apply({ op: "focus", id: "panel" }), /Outside/)
 	assert.ok(camera.position.distanceTo(eye) < 1e-6 && controls.target.distanceTo(target) < 1e-6)
 })
